@@ -1,0 +1,24 @@
+proxies:
+  - name: "tsubasa"
+    type: tsubasa
+    server: "203.0.113.10"
+    port: 30000
+    password: "replace-with-tsubasa-password"
+    udp: true
+    fec: true
+    obfs: true
+    paths: 4
+    port-range: "30000-30063"
+    port-hop: 30
+
+  - name: "cns"
+    type: cns
+    server: "203.0.113.10"
+    port: 23333
+    key: "Meng"
+    password: "replace-with-cns-password"
+    flag: "httpUDP"
+    udp: true
+    tfo: true # 服务端启用 --cns-tfo 与 --tune-sysctl 时建议开启
+    headers:
+      Host: "m.baidu.com"

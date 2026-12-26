@@ -1,0 +1,27 @@
+[Unit]
+Description=tsubasa TUN VPN (tsubasa)
+Documentation=https://github.com/AFK-in-RL/tsubasa
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/tsubasa/tun.env
+ExecStart=/usr/local/bin/tsubasa-tun $TSUBASA_FLAGS
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=yes
+# -gateway 需要写入 /proc/sys/net/ipv4/ip_forward，因此不启用 ProtectKernelTunables。
+ProtectHome=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

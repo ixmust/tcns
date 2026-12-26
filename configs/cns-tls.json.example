@@ -1,0 +1,17 @@
+{
+  "Listen_addr": [":23333"],
+  "Proxy_key": "Meng",
+  "Udp_flag": "httpUDP",
+  "Encrypt_password": "replace-with-strong-password",
+  "Tcp_timeout": 300,
+  "Udp_timeout": 30,
+  "Enable_dns_tcpOverUdp": true,
+  "Enable_httpDNS": true,
+  "Enable_TFO": false,
+  "Tls": {
+    "Listen_addr": [":24443"],
+    "AutoCertHosts": ["m.baidu.com"],
+    "CertFile": "",
+    "KeyFile": ""
+  }
+}

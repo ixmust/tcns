@@ -1,0 +1,96 @@
+name: Test and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. v1.0.0) to publish GitHub Release on manual run'
+        type: string
+        required: false
+        default: ''
+
+concurrency:
+  group: tcns-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: Test and Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check bash syntax and run tests
+        run: |
+          set -euo pipefail
+          bash -n deploy/install.sh
+          bash tests/test_install.sh
+
+      - name: Package release archive
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.release_tag }}" ]]; then
+            VER="${{ inputs.release_tag }}"
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            VER="${{ github.ref_name }}"
+          else
+            VER="dev-$(git rev-parse --short HEAD)"
+          fi
+          mkdir -p dist "stage/tcns-${VER}"
+          cp -r deploy configs systemd tests README.md "stage/tcns-${VER}/"
+          chmod +x "stage/tcns-${VER}/deploy/install.sh" "stage/tcns-${VER}/tests/test_install.sh"
+          tar -czf "dist/tcns-${VER}.tar.gz" -C stage "tcns-${VER}"
+          (cd stage && zip -qr "../dist/tcns-${VER}.zip" "tcns-${VER}")
+          cp deploy/install.sh dist/install.sh
+          (cd dist && sha256sum tcns-* install.sh > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcns-package
+          path: dist/
+          retention-days: 7
+
+  release:
+    name: Create Release
+    needs: test-and-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: tcns-package
+          path: dist
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "name=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: "tcns ${{ steps.tag.outputs.name }}"
+          generate_release_notes: true
+          make_latest: true
+          files: dist/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

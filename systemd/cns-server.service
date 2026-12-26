@@ -1,0 +1,24 @@
+[Unit]
+Description=CuteBi Network Server (cns)
+Documentation=https://github.com/mmmdbybyd/CNS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 跳过上游 cns.go 内的自派生守护循环，由 systemd 直接托管主进程并精确投递信号。
+Environment=CHILD_PORC=true
+ExecStart=/usr/local/bin/cns-server -json /etc/cns/config.json
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+LimitNOFILE=1048576
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
