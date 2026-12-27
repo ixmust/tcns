@@ -2,7 +2,7 @@
 
 本项目是一套纯 Shell 编排的 Linux 服务端部署与管理工具，**直接拉取官方预编译 Release 二进制，不在服务器上安装 `git` / Go 工具链或执行编译**，数秒即可完成单协议或双协议部署：
 
-- **Tsubasa 服务端**：[`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa/releases) 官方预编译 `tsubasa-tun`（静态无 CGO，支持 `SHA256SUMS` 与 ELF 校验；支持固定单端口 / 端口跳跃 / FEC / Obfs / `-streams`）
+- **Tsubasa 服务端**：[`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa/releases) 官方预编译 `tsubasa-tun`（静态无 CGO，支持 `SHA256SUMS` 与 ELF 校验；默认开启 `-multi` 多客户端、`-streams`、`-fec`、`-control` 本地控制面，支持固定单端口 / `nftables` 持久化端口跳跃 / `udp|faketcp|auto` 传输 / `-look quic` 与 `-look-site` 主动探测回落 / 小内存自动保护 / Wire 协议跨代升级拦截）
 - **CNS 服务端**：[`ixmust/cns`](https://github.com/ixmust/cns/releases)（基于 `mmmdbybyd/CNS`）预编译 `linux_amd64` / `linux_arm64`（静态裸二进制，自动 ELF 校验；支持多端口 TCP 监听、XOR 加密、`httpUDP`、HTTP DNS、TCP DNS 转 UDP DNS、TCP FastOpen 及可选 TLS / AutoCert）
 
 导出的导入链接与 YAML 配置严格对齐 `mihomo-Alpha`、`NekoBox-Tsubasa` 与 `miaomiaowu`（喵喵屋）客户端协议字段。
@@ -25,12 +25,12 @@
 
 | 维度 | Tsubasa (`tsubasa-tun.service`) | CNS (`cns-server.service`) |
 | --- | --- | --- |
-| 传输协议 | 纯 **UDP**（含 FEC 前向纠错、多路径、端口跳跃） | **TCP**（HTTP `CONNECT` 伪装 + XOR 加密 + `httpUDP`） |
+| 传输协议 | **UDP**（可选 `faketcp` 或 `auto` UDP+Fake-TCP 共存；含 FEC、多路径、端口跳跃、QUIC 拟态） | **TCP**（HTTP `CONNECT` 伪装 + XOR 加密 + `httpUDP`） |
 | 适用场景 | 高丢包跨境线路、抗限速与低延迟交互 | 免流 / 定向 Host 伪装、仅允许 TCP 代理的环境 |
 | 预编译来源 | `AFK-in-RL/tsubasa` Release（`.tar.gz` + `SHA256SUMS`） | `ixmust/cns` Release（`linux_amd64` / `linux_arm64`） |
-| 默认端口策略 | 随机空闲高位 UDP（`20000–60000`），支持 `A-B` 跳跃 | 随机空闲高位 TCP（`20000–60000`），支持逗号多端口 |
-| systemd 托管要点 | `CAP_NET_ADMIN` + `CAP_NET_RAW` + `/dev/net/tun` | 注入 `CHILD_PORC=true` 跳过上游自派生守护循环 |
-| 客户端导入格式 | `tsubasa://import/v1/<base64url>` + mihomo `type: tsubasa` | `cns://...` + mihomo `type: cns` |
+| 默认端口策略 | 随机空闲高位 UDP（`20000–60000`），支持 `A-B` 跳跃（`>64` 口优先 `nftables` 持久化） | 随机空闲高位 TCP（`20000–60000`），支持逗号多端口 |
+| systemd 托管要点 | `CAP_NET_ADMIN` + `CAP_NET_RAW` + `/dev/net/tun` + `RuntimeDirectory=tsubasa` + `GOMEMLIMIT` | 注入 `CHILD_PORC=true` 跳过上游自派生守护循环 |
+| 客户端导入格式 | `tsubasa://import/v1/<base64url>` + Yamabiko `tsubasa://...` + mihomo `type: tsubasa` | `cns://...` + mihomo `type: cns` |
 
 ## 特性总览
 
@@ -38,7 +38,8 @@
 - **中文交互菜单 + 非交互 CLI**：有控制终端时进入中文部署向导或管理菜单（自动注册为 `tsubasa-cns-manage`）；传入部署参数或 `--non-interactive` 时可完全无人值守执行。
 - **零编译直装 + 自动 GitHub 加速**：无需在 VPS 上安装 `git` 或 Go，内存占用极低；下载前自动检测 `github.com` 连通性，海外主机直连，受限网络自动切换公共加速镜像并支持失败回退与离线本地二进制安装。
 - **一键内核 TCP/BBR 与 TFO 调优**：内置 `--tune-sysctl` 与 `--revert-sysctl`，自动适配 `cake`/`fq` 与 `bbr`，写入独立 drop-in `/etc/sysctl.d/99-tsubasa-cns-tune.conf`，零侵入且随时可回滚。
-- **精准双栈防火墙管理**：仅按注释标签（`tsubasa-tun-install` / `cns-server-install`）增删本脚本写入的 `iptables`、`ip6tables` 与 `ufw` 规则，重配或卸载时不误删管理员既有规则。
+- **精准双栈防火墙与持久化端口跳跃**：按标签管理 `iptables`、`ip6tables`、`ufw`（含 `ufw route allow in on tsub0 out on <WAN_IF>` 解决 Ubuntu/Debian 转发丢包）与 `firewalld`；Tsubasa 大段端口跳跃（`>64` 口）优先生成独立 `tsubasa-porthop.service`（`nftables` 双栈 `inet` → `ip+ip6` → `ip` 自动回退），重启后自动恢复。
+- **小内存 VPS 自保护与上线巡检**：对 `<=600 MiB` 内存主机自动下调 `GOMEMLIMIT=140MiB`、`GOGC=50`、`-conn-window 16M`，并按需启用封顶 `128 MiB` LZ4 `zram` 与带归属标记的 `1 GiB` `/swapfile`（卸载时仅回收本脚本创建项）；内置 `--status` 全面巡检 `tsub0`、控制面 `/v1/users` & `/v1/flows`、跳跃计数与内存状态。
 - **CNS 双栈链接**　自动探测到公网 IPv6 和 IPv4 时，每个 CNS 端口额外生成一条带 `fallback_ipv4` 的链接。NekoBox `cns.2` 导入后优先尝试 IPv6，失败时自动尝试同端口 IPv4。原有单栈链接和 mihomo YAML 保持原格式。
 
 ## 目录结构
@@ -94,6 +95,9 @@ sudo tsubasa-cns-manage
 # 仅刷新并打印全部导入链接与 mihomo YAML（不重新下载、不重启）
 sudo tsubasa-cns-manage --show
 
+# 全面巡检运行状态（tsub0、控制面用户/流、nftables 跳跃计数、监听套接字与内存）
+sudo tsubasa-cns-manage --status
+
 # 仅向标准输出打印合并后的 mihomo proxies YAML（便于重定向保存）
 sudo tsubasa-cns-manage --export-yaml > proxies.yaml
 ```
@@ -119,10 +123,14 @@ sudo tsubasa-cns-manage --tune-sysctl
 sudo tsubasa-cns-manage --revert-sysctl
 ```
 
-**仅部署 Tsubasa（大段跳跃 30000–50000，iptables REDIRECT 到入口 30000）：**
+**仅部署 Tsubasa（大段跳跃 30000–50000，优先 `nftables` 持久化 REDIRECT，开启 UDP+Fake-TCP 与 QUIC 主动探测回落）：**
 
 ```bash
-sudo bash deploy/install.sh --only tsubasa --tsubasa-range 30000-50000
+sudo bash deploy/install.sh --only tsubasa \
+  --tsubasa-range 30000-50000 \
+  --tsubasa-transport auto \
+  --tsubasa-look quic \
+  --tsubasa-look-site www.cloudflare.com:443
 ```
 
 **仅部署 CNS（多端口 + 伪装 Host + 自定义密码与 `Proxy_key`）：**
@@ -219,10 +227,10 @@ rules:
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
 ```
 
-### 3. miaomiaowu（喵喵屋）
+### 3. miaomiaowu（喵喵屋）与 Yamabiko
 
-- 支持直接粘贴 `all-links.txt` 中的 `tsubasa://import/v1/...` 与 `cns://...` 链接导入订阅。
-- 在面板内测速时，请使用基于 `mihomo` 的真连接测速，避免对 Tsubasa 节点执行 TCPing（会因无 TCP 监听返回 `connection refused`）。
+- **miaomiaowu / NekoBox**：直接粘贴 `/etc/tsubasa-cns/all-links.txt` 中的 `tsubasa://import/v1/...` 与 `cns://...` 链接。在面板内测速时，请使用基于 `mihomo` 的真连接测速，避免对纯 UDP Tsubasa 节点执行 TCPing。
+- **Yamabiko 客户端**：额外在 `/etc/tsubasa/yamabiko-link.txt`（权限 `600`）导出标准 `tsubasa://<PSK>@<HOST>:<PORT>?...#<NAME>` 链接，`--show` 同步展示。
 
 ## 完整 CLI 参数与环境变量
 
@@ -233,6 +241,7 @@ rules:
 | `--only all\|tsubasa\|cns` | 指定部署或卸载范围（仅传单侧参数时自动推断） | `all` |
 | `--non-interactive` | 跳过交互菜单，按参数或默认配置直接部署 | 关闭 |
 | `--show` | 查看服务状态并刷新导出链接与 mihomo YAML（不重启） | 关闭 |
+| `--status` | 巡检 Tsubasa/CNS 状态、`tsub0`、控制面 `/v1/users` & `/v1/flows`、跳跃计数、监听端口与内存/Swap | 关闭 |
 | `--export-yaml` | 仅向 stdout 输出合并后的 `proxies:` YAML | 关闭 |
 | `--tune-sysctl` | 应用高延迟 TCP/BBR 缓冲区与 TFO 内核调优（可单独运行） | 关闭 |
 | `--revert-sysctl` | 移除 `/etc/sysctl.d/99-tsubasa-cns-tune.conf` 并重载 | 关闭 |
@@ -246,10 +255,19 @@ rules:
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
 | `--tsubasa-port, --port PORT` | 入口 UDP 端口（`1–65535`） | 复用已有或随机 `20000–60000` |
-| `--tsubasa-range, --range A-B\|none` | 跳跃端口段（`<=64` 口逐口监听，`>64` 口 `REDIRECT`） | 无（固定单端口） |
-| `--tsubasa-password PASS` | 预共享密钥（建议交互输入避免留命令历史） | 复用已有或 24 位随机密钥 |
-| `--tsubasa-name NAME` | 导出节点显示名 | `tsubasa` |
+| `--tsubasa-range, --range, --tsubasa-hop A-B\|none` | 跳跃端口段（`<=64` 口逐口监听，`>64` 口优先 `nftables` 持久化 REDIRECT；关闭可用 `none` 或 `--no-hop`） | 复用已有或无 |
+| `--tsubasa-password PASS` | 预共享密钥（亦可传 `TSUBASA_PSK` 环境变量；强制重置用 `--tsubasa-reset-psk`） | 复用已有或 24 位随机密钥 |
+| `--tsubasa-name NAME` | 导出节点显示名 | 复用已有或 `tsubasa` |
 | `--tsubasa-no-obfs, --no-obfs` | 关闭 Obfs 混淆 | 开启 |
+| `--tsubasa-obfs-prefix none\|tls` | 出站 Obfs 前缀（`v312.25` 服务端自动解码） | `none` |
+| `--tsubasa-transport udp\|faketcp\|auto` | 底层传输协议（`auto` 同端口开启 UDP + Fake-TCP，并自动放行对应 TCP 防火墙端口） | `udp` |
+| `--tsubasa-look auto\|quic` | 拟态模式（`auto` 自动识别纯流/`-obfs`/`-look quic`；`quic` 启用浏览器 QUIC 拟态） | `auto` |
+| `--tsubasa-look-site HOST:PORT` | 主动探测回落站点（如 `www.cloudflare.com:443`） | 空 |
+| `--tsubasa-tun-addr CIDR[,CIDR6]` | TUN 虚拟网段（支持 IPv4 或双栈如 `10.9.0.1/24,fd09::1/64`） | `10.9.0.1/24` |
+| `--tsubasa-wan-if IFACE` | 公网出口网卡名（用于 `nftables` 端口跳跃与 UFW `tsub0` 转发规则） | 自动探测 |
+| `--tsubasa-max-rate RATE` | 服务端流控速率上限（如 `100M`、`1G`） | 空（不限） |
+| `--tsubasa-conn-window SIZE` | 单客户端流窗口上限（`<=600 MiB` 主机默认自动设为 `16M`） | 自动 |
+| `--allow-protocol-upgrade` | 显式放行 Wire Protocol 跨代升级（如 v1 -> v2） | 关闭（拦截保护） |
 | `--tsubasa-version TAG` | Release 版本标签（如 `v312.25`） | `latest` |
 | `--tsubasa-repo OWNER/REPO` | 自定义 GitHub Release 仓库 | `AFK-in-RL/tsubasa` |
 | `--tsubasa-url URL` | 从自定义 URL 下载二进制或 `.tar.gz` | 空 |
@@ -282,6 +300,7 @@ rules:
 ### 可选环境变量
 
 - `INSTALLER_URL`：通过 `curl | sudo bash` 管道安装时，用于自动下载自身注册 `/usr/local/bin/tsubasa-cns-manage`。
+- `TSUBASA_PSK`：非交互部署 Tsubasa 时通过环境变量传入预共享密钥，避免密码留在进程命令行与 Shell 历史中。
 
 ## 升级、防火墙持久化与文件布局
 
@@ -297,7 +316,7 @@ sudo tsubasa-cns-manage --only tsubasa --non-interactive --tsubasa-version v312.
 sudo tsubasa-cns-manage --only cns --non-interactive --cns-version v0.4.3
 ```
 
-> 若 Tsubasa 原先配置了端口跳跃，非交互重跑时请一并传入原 `--tsubasa-range A-B`（或直接在 `sudo tsubasa-cns-manage` 交互菜单中操作），否则省略 `--tsubasa-range` 会切回单端口。
+> 原地升级 Tsubasa 时会自动继承已有的端口、跳跃段、传输模式、拟态与 TUN 网段配置（如需显式关闭端口跳跃请传入 `--no-hop` 或 `--tsubasa-range none`）。若检测到 Wire Protocol 跨代变更（如 v1 → v2），脚本会默认拦截以防旧客户端断连，确认后加 `--allow-protocol-upgrade` 放行。
 
 ### 2. 上游 `mmmdbybyd/CNS` 的 TLS 行为注意事项
 
@@ -315,9 +334,9 @@ sudo tsubasa-cns-manage --only cns --non-interactive --cns-version v0.4.3
 
 所有含密钥的文件均以 `root:root`、`600` 权限写入，请勿对外泄露：
 
-- 可执行程序：`/usr/local/bin/tsubasa-tun`、`/usr/local/bin/cns-server`、`/usr/local/bin/tsubasa-cns-manage`
-- systemd 单元：`/etc/systemd/system/tsubasa-tun.service`、`/etc/systemd/system/cns-server.service`
-- Tsubasa 配置：`/etc/tsubasa/tun.env`、`tun-install.firewall`、`client-link.txt`、`mihomo-proxy.yaml`
+- 可执行程序：`/usr/local/bin/tsubasa-tun`、`/usr/local/bin/cns-server`、`/usr/local/bin/tsubasa-cns-manage`、`/usr/local/sbin/tsubasa-zram.sh`（仅小内存主机）
+- systemd 单元：`/etc/systemd/system/tsubasa-tun.service`、`tsubasa-porthop.service`（大段跳跃时）、`tsubasa-zram.service`（小内存主机）、`cns-server.service`
+- Tsubasa 配置：`/etc/tsubasa/tun.env`、`tun-install.firewall`、`porthop.nft`、`client-link.txt`（NekoBox）、`yamabiko-link.txt`（Yamabiko）、`mihomo-proxy.yaml`、`/run/tsubasa/control.sock`、`/usr/local/share/doc/tsubasa/`
 - CNS 配置：`/etc/cns/config.json`、`meta.env`、`cns-install.firewall`、`client-link.txt`（单栈）、`client-link-dual.txt`（双栈可用时）、`mihomo-proxy.yaml`
 - 双协议汇总与调优：`/etc/tsubasa-cns/all-links.txt`（首选 IPv6）、`mihomo-proxies.yaml`、`all-links-ipv4.txt`（备用 IPv4）、`mihomo-proxies-ipv4.yaml`、`host.env`、`/etc/sysctl.d/99-tsubasa-cns-tune.conf`
 

@@ -28,7 +28,17 @@ TSUBASA_FW_FILE="$TSUBASA_CONF/tun-install.firewall"
 TSUBASA_BIN="/usr/local/bin/tsubasa-tun"
 TSUBASA_TAG="tsubasa-tun-install"
 TSUBASA_LINK_FILE="$TSUBASA_CONF/client-link.txt"
+TSUBASA_YAMABIKO_LINK_FILE="$TSUBASA_CONF/yamabiko-link.txt"
 TSUBASA_YAML_FILE="$TSUBASA_CONF/mihomo-proxy.yaml"
+TSUBASA_CONTROL_SOCK="/run/tsubasa/control.sock"
+TSUBASA_HOP_SERVICE="tsubasa-porthop.service"
+TSUBASA_HOP_UNIT="/etc/systemd/system/$TSUBASA_HOP_SERVICE"
+TSUBASA_HOP_NFT_FILE="$TSUBASA_CONF/porthop.nft"
+TSUBASA_ZRAM_SERVICE="tsubasa-zram.service"
+TSUBASA_ZRAM_UNIT="/etc/systemd/system/$TSUBASA_ZRAM_SERVICE"
+TSUBASA_ZRAM_SCRIPT="/usr/local/sbin/tsubasa-zram.sh"
+TSUBASA_SWAP_MARKER="$TSUBASA_CONF/created-swapfile"
+TSUBASA_DOC_DIR="/usr/local/share/doc/tsubasa"
 
 CNS_SERVICE="cns-server.service"
 CNS_UNIT="/etc/systemd/system/$CNS_SERVICE"
@@ -65,6 +75,7 @@ fi
 target_only=""
 non_interactive=0
 show_mode=0
+status_mode=0
 export_yaml_mode=0
 uninstall_mode=0
 uninstall_target=""
@@ -89,15 +100,43 @@ tsubasa_bin_local=""
 tsubasa_port=""
 tsubasa_port_given=0
 tsubasa_range_arg=""
+tsubasa_range_given=0
 tsubasa_name="tsubasa"
+tsubasa_name_given=0
 tsubasa_password=""
 tsubasa_password_given=0
+tsubasa_reset_psk=0
 tsubasa_obfs=1
+tsubasa_obfs_given=0
+tsubasa_obfs_prefix="none"
+tsubasa_obfs_prefix_given=0
+tsubasa_transport="udp"
+tsubasa_transport_given=0
+tsubasa_look="auto"
+tsubasa_look_given=0
+tsubasa_look_site=""
+tsubasa_look_site_given=0
+tsubasa_tun_addr="10.9.0.1/24"
+tsubasa_tun_addr_given=0
+tsubasa_wan_if=""
+tsubasa_wan_if_given=0
+tsubasa_max_rate=""
+tsubasa_max_rate_given=0
+tsubasa_conn_window=""
+tsubasa_conn_window_given=0
+tsubasa_allow_proto_upgrade=0
 tsubasa_redirect="-"
 tsubasa_client_port=""
 tsubasa_client_range=""
 tsubasa_saved_range=""
 tsubasa_saved_obfs=0
+tsubasa_saved_obfs_prefix=""
+tsubasa_saved_transport=""
+tsubasa_saved_look=""
+tsubasa_saved_look_site=""
+tsubasa_saved_tun_addr=""
+tsubasa_saved_max_rate=""
+tsubasa_saved_conn_window=""
 tsubasa_first=0
 tsubasa_last=0
 
@@ -130,6 +169,8 @@ cns_tls_key=""
 old_tsubasa_input=""
 old_tsubasa_redirect="-"
 old_tsubasa_port=""
+old_tsubasa_tcp=""
+old_tsubasa_wan_if=""
 old_cns_ports=""
 work=""
 host_arch=""
@@ -155,6 +196,7 @@ usage() {
   --only TARGET              操作范围：all（默认）| tsubasa | cns
   --non-interactive          跳过交互菜单，按参数或默认配置直接部署
   --show                     查看已安装服务状态，刷新并打印导入链接与 mihomo YAML
+  --status                   全面巡检服务状态、监听端口、tsub0、控制面用户/流、跳跃计数与内存/Swap
   --export-yaml              仅向标准输出打印合并后的 mihomo proxies YAML 片段
   --tune-sysctl              应用高延迟 TCP/BBR 缓冲区与 TFO 内核调优（可单独执行或随部署一起执行）
   --revert-sysctl            移除本脚本写入的内核调优文件并重载 sysctl
@@ -166,10 +208,21 @@ usage() {
 
 Tsubasa 选项（直接下载预编译 Release，不在服务器编译）：
   --tsubasa-port, --port P   指定入口 UDP 端口（1–65535）；默认复用已有或随机选取空闲端口
-  --tsubasa-range, --range R 启用端口跳跃（A-B）或关闭跳跃（none）；<=64 口逐口监听，>64 口 REDIRECT
-  --tsubasa-password PASS    指定 Tsubasa 密码；默认复用已有或随机生成 24 位密钥
+  --tsubasa-range, --range R 启用端口跳跃（A-B）或关闭跳跃（none）；<=64 口逐口监听，>64 口优先 nftables 持久化 REDIRECT
+  --tsubasa-hop A-B / --no-hop  --tsubasa-range 的便捷别名
+  --tsubasa-password PASS    指定 Tsubasa 密码（亦可传环境变量 TSUBASA_PSK 避免暴露命令行）；默认复用已有或随机生成
+  --tsubasa-reset-psk        重新生成随机 Tsubasa 密码（覆盖已有密码）
   --tsubasa-name NAME        节点名称，默认 tsubasa
-  --tsubasa-no-obfs,--no-obfs 关闭 Obfs 混淆（默认开启）
+  --tsubasa-no-obfs,--no-obfs 关闭 Obfs 混淆（默认开启；v312.25 服务端可自动识别客户端伪装）
+  --tsubasa-obfs-prefix MODE 出站 Obfs 前缀：none（默认）| tls
+  --tsubasa-transport MODE   底层传输：udp（默认）| faketcp | auto（UDP + Fake-TCP 同端口共存）
+  --tsubasa-look MODE        拟态模式：auto（默认，v312.25 自动识别）| quic（浏览器 QUIC 拟态）
+  --tsubasa-look-site H:P    主动探测回落目标（host:port，例如 www.cloudflare.com:443）
+  --tsubasa-tun-addr CIDR    TUN 虚拟网段（默认 10.9.0.1/24，支持双栈如 10.9.0.1/24,fd09::1/64）
+  --tsubasa-wan-if IFACE     指定公网出口网卡名（用于 nftables 端口跳跃与 UFW tsub0 转发规则）
+  --tsubasa-max-rate RATE    服务端流控速率上限（如 100M、1G）
+  --tsubasa-conn-window SIZE 单客户端流窗口上限（如 16M、32M；<=600 MiB 小内存主机默认自动设 16M）
+  --allow-protocol-upgrade   允许 Tsubasa Wire Protocol 跨代升级（如 v1 -> v2）
   --tsubasa-version TAG      指定 Release 版本标签（默认 latest，例如 v312.25）
   --tsubasa-repo OWNER/REPO  自定义 Release 仓库（默认 AFK-in-RL/tsubasa）
   --tsubasa-url URL          直接从指定 URL 下载预编译二进制或 .tar.gz 压缩包
@@ -204,6 +257,10 @@ EOF
 # ===== 校验与转义工具（纯函数，支持直接单元测试） =====
 valid_port() {
     [[ ${1-} =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+has_ascii_ctrl() {
+    [[ ${1-} == *[$'\x01'-$'\x1f'$'\x7f']* ]]
 }
 
 valid_positive_int() {
@@ -263,6 +320,137 @@ valid_server_host() {
 
 valid_github_repo() {
     [[ ${1-} =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+}
+
+valid_iface_name() {
+    [[ ${1-} =~ ^[A-Za-z0-9._:@-]{1,32}$ ]]
+}
+
+valid_host_port() {
+    local val=${1-} host="" port=""
+    [[ -n $val && ! $val =~ [[:space:][:cntrl:]] ]] || return 1
+    if [[ $val =~ ^\[([0-9a-fA-F:]+)\]:([0-9]{1,5})$ ]]; then
+        host=${BASH_REMATCH[1]}
+        port=${BASH_REMATCH[2]}
+        valid_ipv6 "$host" && valid_port "$port"
+        return $?
+    elif [[ $val =~ ^([^:]+):([0-9]{1,5})$ ]]; then
+        host=${BASH_REMATCH[1]}
+        port=${BASH_REMATCH[2]}
+        valid_server_host "$host" && valid_port "$port"
+        return $?
+    fi
+    return 1
+}
+
+valid_rate_or_size() {
+    local val=${1-}
+    [[ $val =~ ^([0-9]+)([kKmMgG]?)$ ]] || return 1
+    (( 10#${BASH_REMATCH[1]} >= 1 ))
+}
+
+valid_cidr_item() {
+    local item=${1-} addr="" prefix=""
+    [[ $item == */* ]] || return 1
+    addr=${item%/*}
+    prefix=${item#*/}
+    [[ $prefix =~ ^[0-9]{1,3}$ ]] || return 1
+    if valid_ipv4 "$addr"; then
+        (( 10#$prefix >= 1 && 10#$prefix <= 32 ))
+        return $?
+    elif valid_ipv6 "$addr"; then
+        (( 10#$prefix >= 1 && 10#$prefix <= 128 ))
+        return $?
+    fi
+    return 1
+}
+
+valid_tun_addr_spec() {
+    local raw=${1-} item
+    local -a items=()
+    [[ -n $raw && ! $raw =~ [[:space:][:cntrl:]] ]] || return 1
+    IFS=',' read -r -a items <<< "$raw"
+    (( ${#items[@]} >= 1 && ${#items[@]} <= 2 )) || return 1
+    for item in "${items[@]}"; do
+        valid_cidr_item "$item" || return 1
+    done
+    return 0
+}
+
+detect_tsubasa_wire_protocol() {
+    local ver_out=${1-}
+    if [[ $ver_out =~ [Ww]ire[[:space:]]+[Pp]rotocol[[:space:]]*:?[[:space:]]*([0-9]+) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    if [[ $ver_out =~ [Pp]rotocol[[:space:]]*:?[[:space:]]*v?([0-9]+) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    if [[ $ver_out =~ [Ww]ire[[:space:]]+v?([0-9]+) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    printf ''
+}
+
+tsubasa_ram_tuning_profile() {
+    local ram_mb=${1:-0}
+    if [[ $ram_mb =~ ^[0-9]+$ ]] && (( ram_mb > 0 && ram_mb <= 600 )); then
+        printf '140MiB|50|16M|1'
+    elif [[ $ram_mb =~ ^[0-9]+$ ]] && (( ram_mb > 0 && ram_mb <= 1200 )); then
+        printf '400MiB|100||0'
+    else
+        printf '768MiB|100||0'
+    fi
+}
+
+render_tsubasa_porthop_nft() {
+    local family=$1 wan_if=$2 hop_range=$3 target_port=$4
+    local if_match=""
+    if [[ -n $wan_if ]]; then
+        if_match="iifname \"$wan_if\" "
+    fi
+    case "$family" in
+        inet)
+            cat <<EOF
+table inet tsubasa_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        ${if_match}udp dport ${hop_range} counter redirect to :${target_port}
+    }
+}
+EOF
+            ;;
+        dual)
+            cat <<EOF
+table ip tsubasa_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        ${if_match}udp dport ${hop_range} counter redirect to :${target_port}
+    }
+}
+table ip6 tsubasa_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        ${if_match}udp dport ${hop_range} counter redirect to :${target_port}
+    }
+}
+EOF
+            ;;
+        ip)
+            cat <<EOF
+table ip tsubasa_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        ${if_match}udp dport ${hop_range} counter redirect to :${target_port}
+    }
+}
+EOF
+            ;;
+        *)
+            return 1 ;;
+    esac
 }
 
 apply_gh_proxy() {
@@ -402,7 +590,7 @@ kv_read_value() {
     else
         return 2
     fi
-    [[ ! $out =~ [[:cntrl:]] ]] || return 2
+    ! has_ascii_ctrl "$out" || return 2
     printf '%s' "$out"
     return 0
 }
@@ -562,6 +750,48 @@ build_tsubasa_link() {
     printf 'tsubasa://import/v1/%s' "$encoded"
 }
 
+build_yamabiko_link() {
+    local host=$1 port=$2 name=$3 pw=$4 obfs=${5:-1} range=${6-} look=${7:-auto} look_site=${8-} transport=${9:-udp} obfs_prefix=${10:-none}
+    local uri_host query="" sni_host=""
+    uri_host=$(format_host_for_uri "$host")
+
+    if [[ $transport == "faketcp" ]]; then
+        query="transport=faketcp"
+    elif [[ $transport == "auto" ]]; then
+        query="transport=faketcp-auto"
+    fi
+
+    if [[ $look == "quic" ]]; then
+        sni_host=${look_site%:*}
+        sni_host=${sni_host#[}
+        sni_host=${sni_host%]}
+        sni_host=${sni_host:-www.cloudflare.com}
+        if [[ -n $query ]]; then query+="&"; fi
+        query+="look=quic&sni=$(url_encode "$sni_host")"
+    elif (( obfs )); then
+        local pref="tls"
+        if [[ $obfs_prefix == "none" || $obfs_prefix == "tls" ]]; then
+            pref="tls"
+        else
+            pref=$obfs_prefix
+        fi
+        if [[ -n $query ]]; then query+="&"; fi
+        query+="obfs=$(url_encode "$pref")"
+    fi
+
+    if [[ $transport != "faketcp" ]]; then
+        if [[ -n $query ]]; then query+="&"; fi
+        if [[ -n $range ]]; then
+            query+="hop=$(url_encode "$range")"
+        else
+            query+="hop=off"
+        fi
+    fi
+
+    printf 'tsubasa://%s@%s:%s?%s#%s' \
+        "$(url_encode "$pw")" "$uri_host" "$port" "$query" "$(url_encode "$name")"
+}
+
 render_tsubasa_yaml_entry() {
     local host=$1 port=$2 name=$3 pw=$4 obfs=$5 range=$6 hop=$7
     local ob_yaml
@@ -644,6 +874,9 @@ parse_args() {
             --show)
                 show_mode=1
                 shift ;;
+            --status)
+                status_mode=1
+                shift ;;
             --export-yaml)
                 export_yaml_mode=1
                 shift ;;
@@ -685,30 +918,106 @@ parse_args() {
                 install_option=1
                 tsubasa_option_seen=1
                 shift 2 ;;
-            --tsubasa-range|--range)
+            --tsubasa-range|--range|--tsubasa-hop)
                 (( $# >= 2 )) || die "$1 缺少参数"
                 [[ -n $2 ]] || die "$1 不能为空"
                 tsubasa_range_arg=$2
+                tsubasa_range_given=1
                 install_option=1
                 tsubasa_option_seen=1
                 shift 2 ;;
+            --no-hop)
+                tsubasa_range_arg="none"
+                tsubasa_range_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift ;;
             --tsubasa-password)
                 (( $# >= 2 )) || die "--tsubasa-password 缺少参数"
                 tsubasa_password=$2
                 tsubasa_password_given=1
+                tsubasa_reset_psk=0
                 install_option=1
                 tsubasa_option_seen=1
                 shift 2 ;;
+            --tsubasa-reset-psk)
+                tsubasa_reset_psk=1
+                tsubasa_password=""
+                tsubasa_password_given=0
+                install_option=1
+                tsubasa_option_seen=1
+                shift ;;
             --tsubasa-name)
                 (( $# >= 2 )) || die "--tsubasa-name 缺少参数"
                 tsubasa_name=$2
+                tsubasa_name_given=1
                 install_option=1
                 tsubasa_option_seen=1
                 shift 2 ;;
             --tsubasa-no-obfs|--no-obfs)
                 tsubasa_obfs=0
+                tsubasa_obfs_given=1
                 install_option=1
                 tsubasa_option_seen=1
+                shift ;;
+            --tsubasa-obfs-prefix)
+                (( $# >= 2 )) || die "--tsubasa-obfs-prefix 缺少参数"
+                tsubasa_obfs_prefix=$2
+                tsubasa_obfs_prefix_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --tsubasa-transport)
+                (( $# >= 2 )) || die "--tsubasa-transport 缺少参数"
+                tsubasa_transport=$2
+                tsubasa_transport_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --tsubasa-look)
+                (( $# >= 2 )) || die "--tsubasa-look 缺少参数"
+                tsubasa_look=$2
+                tsubasa_look_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --tsubasa-look-site)
+                (( $# >= 2 )) || die "--tsubasa-look-site 缺少参数"
+                tsubasa_look_site=$2
+                tsubasa_look_site_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --tsubasa-tun-addr)
+                (( $# >= 2 )) || die "--tsubasa-tun-addr 缺少参数"
+                tsubasa_tun_addr=$2
+                tsubasa_tun_addr_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --tsubasa-wan-if)
+                (( $# >= 2 )) || die "--tsubasa-wan-if 缺少参数"
+                tsubasa_wan_if=$2
+                tsubasa_wan_if_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --tsubasa-max-rate)
+                (( $# >= 2 )) || die "--tsubasa-max-rate 缺少参数"
+                tsubasa_max_rate=$2
+                tsubasa_max_rate_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --tsubasa-conn-window)
+                (( $# >= 2 )) || die "--tsubasa-conn-window 缺少参数"
+                tsubasa_conn_window=$2
+                tsubasa_conn_window_given=1
+                install_option=1
+                tsubasa_option_seen=1
+                shift 2 ;;
+            --allow-protocol-upgrade)
+                tsubasa_allow_proto_upgrade=1
                 shift ;;
             --tsubasa-version)
                 (( $# >= 2 )) || die "--tsubasa-version 缺少参数"
@@ -871,17 +1180,18 @@ parse_args() {
     local mode_count=0
     if (( uninstall_mode )); then mode_count=$((mode_count + 1)); fi
     if (( show_mode )); then mode_count=$((mode_count + 1)); fi
+    if (( status_mode )); then mode_count=$((mode_count + 1)); fi
     if (( export_yaml_mode )); then mode_count=$((mode_count + 1)); fi
     if (( revert_sysctl_mode )); then mode_count=$((mode_count + 1)); fi
-    (( mode_count <= 1 )) || die "--show、--export-yaml、--revert-sysctl 与 --uninstall 不能同时使用"
-    if (( tune_sysctl_mode && (revert_sysctl_mode || uninstall_mode || show_mode || export_yaml_mode) )); then
-        die "--tune-sysctl 不能与 --revert-sysctl / --uninstall / --show / --export-yaml 同时使用"
+    (( mode_count <= 1 )) || die "--show、--status、--export-yaml、--revert-sysctl 与 --uninstall 不能同时使用"
+    if (( tune_sysctl_mode && (revert_sysctl_mode || uninstall_mode || show_mode || status_mode || export_yaml_mode) )); then
+        die "--tune-sysctl 不能与 --revert-sysctl / --uninstall / --show / --status / --export-yaml 同时使用"
     fi
     if (( uninstall_mode && install_option )); then
         die "--uninstall 不能与部署选项混用"
     fi
-    if (( (show_mode || export_yaml_mode || revert_sysctl_mode) && (install_option || non_interactive) )); then
-        die "--show / --export-yaml / --revert-sysctl 不能与部署选项或 --non-interactive 混用"
+    if (( (show_mode || status_mode || export_yaml_mode || revert_sysctl_mode) && (install_option || non_interactive) )); then
+        die "--show / --status / --export-yaml / --revert-sysctl 不能与部署选项或 --non-interactive 混用"
     fi
     if (( server_host_given )); then
         valid_server_host "$server_host" || die "--server-host 无效：$server_host"
@@ -925,7 +1235,7 @@ validate_tsubasa_options() {
         tsubasa_last=$((10#$tsubasa_last))
         (( tsubasa_first < tsubasa_last )) || die "端口段起点必须小于终点"
 
-        if (( !tsubasa_port_given )); then
+        if [[ -z $tsubasa_port ]]; then
             tsubasa_port=$tsubasa_first
         fi
         tsubasa_client_range="$tsubasa_first-$tsubasa_last"
@@ -936,9 +1246,34 @@ validate_tsubasa_options() {
             tsubasa_redirect="$tsubasa_first:$tsubasa_last"
         fi
     fi
-    [[ -n $tsubasa_name && ! $tsubasa_name =~ [[:cntrl:]] ]] || die "Tsubasa 节点名不能为空或含控制字符"
+    [[ -n $tsubasa_name ]] && ! has_ascii_ctrl "$tsubasa_name" || die "Tsubasa 节点名不能为空或含控制字符"
     if (( tsubasa_password_given )); then
         [[ -n $tsubasa_password && ! $tsubasa_password =~ [[:cntrl:]] ]] || die "Tsubasa 密码不能为空或含控制字符"
+    fi
+    case "$tsubasa_transport" in
+        udp|faketcp|auto) ;;
+        *) die "--tsubasa-transport 仅支持 udp、faketcp 或 auto：$tsubasa_transport" ;;
+    esac
+    case "$tsubasa_look" in
+        auto|quic) ;;
+        *) die "--tsubasa-look 仅支持 auto 或 quic：$tsubasa_look" ;;
+    esac
+    case "$tsubasa_obfs_prefix" in
+        none|tls) ;;
+        *) die "--tsubasa-obfs-prefix 仅支持 none 或 tls：$tsubasa_obfs_prefix" ;;
+    esac
+    if [[ -n $tsubasa_look_site ]]; then
+        valid_host_port "$tsubasa_look_site" || die "--tsubasa-look-site 须为 host:port 格式（例如 www.cloudflare.com:443）：$tsubasa_look_site"
+    fi
+    valid_tun_addr_spec "$tsubasa_tun_addr" || die "--tsubasa-tun-addr 须为有效 CIDR（如 10.9.0.1/24 或 10.9.0.1/24,fd09::1/64）：$tsubasa_tun_addr"
+    if [[ -n $tsubasa_wan_if ]]; then
+        valid_iface_name "$tsubasa_wan_if" || die "--tsubasa-wan-if 网卡名无效：$tsubasa_wan_if"
+    fi
+    if [[ -n $tsubasa_max_rate ]]; then
+        valid_rate_or_size "$tsubasa_max_rate" || die "--tsubasa-max-rate 格式无效（例如 100M、1G）：$tsubasa_max_rate"
+    fi
+    if [[ -n $tsubasa_conn_window ]]; then
+        valid_rate_or_size "$tsubasa_conn_window" || die "--tsubasa-conn-window 格式无效（例如 16M、32M）：$tsubasa_conn_window"
     fi
     if [[ -n $tsubasa_bin_local && -n $tsubasa_url ]]; then
         die "--tsubasa-bin 与 --tsubasa-url 不能同时指定"
@@ -984,7 +1319,7 @@ validate_cns_options() {
         fi
     fi
 
-    [[ -n $cns_name && ! $cns_name =~ [[:cntrl:]] ]] || die "CNS 节点名不能为空或含控制字符"
+    [[ -n $cns_name ]] && ! has_ascii_ctrl "$cns_name" || die "CNS 节点名不能为空或含控制字符"
     [[ -n $cns_key && ! $cns_key =~ [[:cntrl:]] && $cns_key != *:* ]] || die "CNS Proxy_key 无效（不能为空、不能含冒号或控制字符）"
     [[ -n $cns_flag && ! $cns_flag =~ [[:cntrl:]] ]] || die "CNS Udp_flag 不能为空或含控制字符"
     if [[ -n $cns_host ]]; then
@@ -1323,6 +1658,11 @@ fetch_tsubasa_binary() {
         found=$(find "$extract_dir" -type f -name 'tsubasa-tun' | head -n 1)
         [[ -n $found ]] || die "预编译压缩包中未找到 tsubasa-tun 二进制"
         cp -- "$found" "$dst"
+        mkdir -p "$work/tsubasa-docs"
+        local doc_file
+        while IFS= read -r doc_file; do
+            [[ -n $doc_file ]] && cp -- "$doc_file" "$work/tsubasa-docs/" 2>/dev/null || true
+        done < <(find "$extract_dir" -maxdepth 3 -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' \))
     else
         if (( use_gh_download )); then
             download_github_file "$raw_url" "$dst"
@@ -1456,15 +1796,218 @@ ufw_proto_rule() {
     fi
 }
 
+ufw_route_rule() {
+    local action=$1 in_if=$2 out_if=$3 tag=$4
+    local rules status line base present=0 owned=0
+    [[ -n $in_if && -n $out_if && $out_if != "-" ]] || return 0
+    if ! command -v ufw >/dev/null 2>&1; then return 0; fi
+    if [[ $action == add ]]; then
+        status=$(ufw status) || die "无法读取 ufw 状态"
+        [[ $status == 'Status: active'* ]] || return 0
+    fi
+    rules=$(ufw show added) || die "无法查询 ufw 已配置规则"
+    while IFS= read -r line; do
+        base=${line%% comment *}
+        case "$base" in
+            "ufw route allow in on $in_if out on $out_if"|\
+            "ufw route allow in on $in_if out on $out_if from any to any")
+                present=1
+                case "${line#"$base"}" in
+                    " comment '$tag'"|" comment \"$tag\""|" comment $tag") owned=1 ;;
+                esac
+                ;;
+        esac
+    done <<< "$rules"
+    if [[ $action == add && $present == 0 ]]; then
+        ufw route allow in on "$in_if" out on "$out_if" comment "$tag" || \
+            warn "无法添加 ufw 转发规则（$in_if -> $out_if），请手工确认 UFW FORWARD 策略"
+    elif [[ $action == delete && $owned == 1 ]]; then
+        ufw --force route delete allow in on "$in_if" out on "$out_if" || \
+            warn "无法删除 ufw 转发规则（$in_if -> $out_if）"
+    fi
+}
+
+firewalld_proto_rule() {
+    local action=$1 proto=$2 spec=$3
+    local fw_spec=${spec//:/-}
+    if ! command -v firewall-cmd >/dev/null 2>&1; then return 0; fi
+    systemctl is-active --quiet firewalld 2>/dev/null || return 0
+    if [[ $action == add ]]; then
+        firewall-cmd --permanent --add-port="${fw_spec}/${proto}" >/dev/null 2>&1 || \
+            warn "firewalld 放行 ${fw_spec}/${proto} 失败，请手工确认"
+    elif [[ $action == delete ]]; then
+        firewall-cmd --permanent --remove-port="${fw_spec}/${proto}" >/dev/null 2>&1 || true
+    fi
+}
+
+reload_firewalld_if_active() {
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        firewall-cmd --reload >/dev/null 2>&1 || warn "firewalld 重载失败，请手工执行 firewall-cmd --reload"
+    fi
+}
+
+detect_wan_if() {
+    local iface=""
+    if command -v ip >/dev/null 2>&1; then
+        iface=$(ip -4 route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        if [[ -z $iface || $iface == tsub* || $iface == lo ]]; then
+            iface=$(ip -6 route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        fi
+    fi
+    if [[ -n $iface && $iface != tsub* && $iface != lo ]] && valid_iface_name "$iface"; then
+        printf '%s' "$iface"
+    fi
+}
+
+get_host_ram_mb() {
+    local kb=""
+    if [[ -r /proc/meminfo ]]; then
+        kb=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null) || kb=""
+    fi
+    if [[ $kb =~ ^[0-9]+$ ]] && (( kb > 0 )); then
+        printf '%s' $(( kb / 1024 ))
+    else
+        printf '0'
+    fi
+}
+
+configure_low_ram_swap() {
+    local ram_mb=$1
+    local swap_mb=0
+    if [[ -r /proc/meminfo ]]; then
+        swap_mb=$(awk '/^SwapTotal:/ { printf "%d", $2 / 1024; exit }' /proc/meminfo 2>/dev/null) || swap_mb=0
+    fi
+    if (( swap_mb < 512 )) && [[ ! -f /swapfile ]]; then
+        info "检测到低内存 VPS（${ram_mb} MiB RAM，Swap ${swap_mb} MiB），创建 1 GiB /swapfile 防止高并发 OOM…"
+        if { fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none; } &&
+           chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+            mkdir -p "$TSUBASA_CONF"
+            printf 'created-by=%s\n' "$TSUBASA_TAG" > "$TSUBASA_SWAP_MARKER"
+            chmod 600 "$TSUBASA_SWAP_MARKER"
+            if [[ -w /etc/fstab ]] && ! grep -q '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
+                printf '/swapfile none swap sw 0 0\n' >> /etc/fstab
+            fi
+            info "已启用 1 GiB /swapfile（卸载 Tsubasa 时将自动回收本脚本创建的 swapfile）。"
+        else
+            rm -f -- /swapfile 2>/dev/null || true
+            warn "未能创建 /swapfile（可能是受限容器环境），继续使用 GOMEMLIMIT 限流。"
+        fi
+    fi
+
+    if [[ -e /dev/zram0 ]] || (command -v modprobe >/dev/null 2>&1 && modprobe zram 2>/dev/null); then
+        mkdir -p "$(dirname "$TSUBASA_ZRAM_SCRIPT")"
+        cat > "$TSUBASA_ZRAM_SCRIPT" <<'ZEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+modprobe zram 2>/dev/null || true
+[[ -b /dev/zram0 ]] || exit 0
+if swapon --show --noheadings 2>/dev/null | grep -q '/dev/zram0'; then
+    echo 96M > /sys/block/zram0/mem_limit 2>/dev/null || true
+    exit 0
+fi
+echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+if grep -qw lz4 /sys/block/zram0/comp_algorithm 2>/dev/null; then
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+fi
+echo 128M > /sys/block/zram0/disksize
+echo 96M > /sys/block/zram0/mem_limit 2>/dev/null || true
+mkswap /dev/zram0 >/dev/null 2>&1
+swapon -p 100 /dev/zram0
+ZEOF
+        chmod 755 "$TSUBASA_ZRAM_SCRIPT"
+        cat > "$TSUBASA_ZRAM_UNIT" <<EOF
+[Unit]
+Description=LZ4 ZRAM compressed RAM swap for Tsubasa
+DefaultDependencies=no
+Before=swap.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$TSUBASA_ZRAM_SCRIPT
+
+[Install]
+WantedBy=swap.target
+EOF
+        chmod 644 "$TSUBASA_ZRAM_UNIT"
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable "$TSUBASA_ZRAM_SERVICE" >/dev/null 2>&1 || true
+        if "$TSUBASA_ZRAM_SCRIPT" >/dev/null 2>&1; then
+            info "已为低内存主机启用 128 MiB LZ4 zram（物理上限 96 MiB，pri=100）。"
+        fi
+    fi
+}
+
+remove_tsubasa_porthop_nft() {
+    if [[ -f $TSUBASA_HOP_UNIT ]] || systemctl list-unit-files "$TSUBASA_HOP_SERVICE" >/dev/null 2>&1; then
+        systemctl disable --now "$TSUBASA_HOP_SERVICE" 2>/dev/null || true
+    fi
+    rm -f -- "$TSUBASA_HOP_UNIT" "$TSUBASA_HOP_NFT_FILE"
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet tsubasa_hop 2>/dev/null || true
+        nft delete table ip tsubasa_hop 2>/dev/null || true
+        nft delete table ip6 tsubasa_hop 2>/dev/null || true
+    fi
+}
+
+configure_tsubasa_porthop_nft() {
+    local wan_if=$1 hop_range=$2 target_port=$3
+    local nft_bin family=""
+    command -v nft >/dev/null 2>&1 || return 1
+    nft_bin=$(command -v nft)
+    mkdir -p "$TSUBASA_CONF"
+
+    local cand
+    for cand in inet dual ip; do
+        render_tsubasa_porthop_nft "$cand" "$wan_if" "$hop_range" "$target_port" > "$TSUBASA_HOP_NFT_FILE"
+        if "$nft_bin" -c -f "$TSUBASA_HOP_NFT_FILE" >/dev/null 2>&1; then
+            family=$cand
+            break
+        fi
+    done
+    if [[ -z $family ]]; then
+        rm -f -- "$TSUBASA_HOP_NFT_FILE"
+        return 1
+    fi
+    chmod 600 "$TSUBASA_HOP_NFT_FILE"
+
+    cat > "$TSUBASA_HOP_UNIT" <<EOF
+[Unit]
+Description=Tsubasa UDP Port Hopping ($hop_range -> $target_port)
+After=network-online.target $TSUBASA_SERVICE
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-$nft_bin delete table inet tsubasa_hop
+ExecStart=-$nft_bin delete table ip tsubasa_hop
+ExecStart=-$nft_bin delete table ip6 tsubasa_hop
+ExecStart=$nft_bin -f $TSUBASA_HOP_NFT_FILE
+ExecStop=-$nft_bin delete table inet tsubasa_hop
+ExecStop=-$nft_bin delete table ip tsubasa_hop
+ExecStop=-$nft_bin delete table ip6 tsubasa_hop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$TSUBASA_HOP_UNIT"
+    systemctl daemon-reload || return 1
+    systemctl enable "$TSUBASA_HOP_SERVICE" >/dev/null 2>&1 || return 1
+    systemctl restart "$TSUBASA_HOP_SERVICE" || return 1
+    info "已启用持久化 nftables 端口跳跃（$TSUBASA_HOP_SERVICE，模式：$family，UDP $hop_range -> :$target_port）"
+    return 0
+}
+
 persist_firewall() {
+    reload_firewalld_if_active
     if command -v netfilter-persistent >/dev/null 2>&1 &&
        [[ -x /usr/share/netfilter-persistent/plugins.d/15-ip4tables ]]; then
         netfilter-persistent save || warn "防火墙持久化失败，请检查 netfilter-persistent 配置"
-    else
+    elif ! systemctl is-active --quiet firewalld 2>/dev/null &&
+         ! (command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'); then
         warn "iptables 规则尚未持久化。请使用 iptables-persistent/netfilter-persistent 或系统防火墙同步，以免重启后规则丢失。"
-    fi
-    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        warn "检测到 firewalld 正在运行，请确认已在 firewalld 与云安全组中放行对应端口。"
     fi
 }
 
@@ -1472,22 +2015,32 @@ load_tsubasa_firewall() {
     old_tsubasa_input=""
     old_tsubasa_redirect="-"
     old_tsubasa_port=""
-    local extra=""
+    old_tsubasa_tcp=""
+    old_tsubasa_wan_if=""
+    local tok_tcp="" tok_wan="" extra=""
     if [[ -f $TSUBASA_FW_FILE ]]; then
-        read -r old_tsubasa_input old_tsubasa_redirect old_tsubasa_port extra < "$TSUBASA_FW_FILE" || \
+        read -r old_tsubasa_input old_tsubasa_redirect old_tsubasa_port tok_tcp tok_wan extra < "$TSUBASA_FW_FILE" || \
             die "无法读取 $TSUBASA_FW_FILE"
         [[ $old_tsubasa_input =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ &&
            $old_tsubasa_redirect =~ ^(-|[0-9]{1,5}:[0-9]{1,5})$ &&
            -z $extra ]] && valid_port "$old_tsubasa_port" || \
             die "Tsubasa 防火墙状态文件无效：$TSUBASA_FW_FILE"
+        if [[ -n $tok_tcp && $tok_tcp != "-" ]]; then
+            [[ $tok_tcp =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]] || die "Tsubasa 防火墙状态 TCP 字段无效：$TSUBASA_FW_FILE"
+            old_tsubasa_tcp=$tok_tcp
+        fi
+        if [[ -n $tok_wan && $tok_wan != "-" ]]; then
+            valid_iface_name "$tok_wan" || die "Tsubasa 防火墙状态网卡字段无效：$TSUBASA_FW_FILE"
+            old_tsubasa_wan_if=$tok_wan
+        fi
     fi
 }
 
 tsubasa_firewall() {
-    local action=$1 accept=$2 redir=$3 target=$4
+    local action=$1 accept=$2 redir=$3 target=$4 tcp_spec=${5-} wan_if=${6-} use_nft_hop=${7:-0}
     need iptables
     ipt -t filter -S INPUT >/dev/null || die "无法访问 iptables INPUT 链"
-    if [[ $redir != "-" ]]; then
+    if [[ $redir != "-" && $use_nft_hop == 0 ]]; then
         ipt -t nat -S PREROUTING >/dev/null || die "无法访问 iptables nat PREROUTING 链"
     fi
     if [[ $action == delete && $redir != "-" ]]; then
@@ -1497,9 +2050,25 @@ tsubasa_firewall() {
             -j REDIRECT --to-ports "$target"
     fi
     ufw_proto_rule "$action" udp "$accept" "$TSUBASA_TAG"
+    firewalld_proto_rule "$action" udp "$accept"
     change_ipt_rule "$action" filter INPUT -p udp --dport "$accept" -m comment --comment "$TSUBASA_TAG" -j ACCEPT
     change_ip6t_rule_best_effort "$action" filter INPUT -p udp --dport "$accept" -m comment --comment "$TSUBASA_TAG" -j ACCEPT
-    if [[ $action == add && $redir != "-" ]]; then
+    if [[ $redir != "-" && $redir != "$accept" ]]; then
+        ufw_proto_rule "$action" udp "$redir" "$TSUBASA_TAG"
+        firewalld_proto_rule "$action" udp "$redir"
+        change_ipt_rule "$action" filter INPUT -p udp --dport "$redir" -m comment --comment "$TSUBASA_TAG" -j ACCEPT
+        change_ip6t_rule_best_effort "$action" filter INPUT -p udp --dport "$redir" -m comment --comment "$TSUBASA_TAG" -j ACCEPT
+    fi
+    if [[ -n $tcp_spec && $tcp_spec != "-" ]]; then
+        ufw_proto_rule "$action" tcp "$tcp_spec" "$TSUBASA_TAG"
+        firewalld_proto_rule "$action" tcp "$tcp_spec"
+        change_ipt_rule "$action" filter INPUT -p tcp --dport "$tcp_spec" -m comment --comment "$TSUBASA_TAG" -j ACCEPT
+        change_ip6t_rule_best_effort "$action" filter INPUT -p tcp --dport "$tcp_spec" -m comment --comment "$TSUBASA_TAG" -j ACCEPT
+    fi
+    if [[ -n $wan_if && $wan_if != "-" ]]; then
+        ufw_route_rule "$action" tsub0 "$wan_if" "$TSUBASA_TAG"
+    fi
+    if [[ $action == add && $redir != "-" && $use_nft_hop == 0 ]]; then
         change_ipt_rule add nat PREROUTING -p udp --dport "$redir" -m comment --comment "$TSUBASA_TAG" \
             -j REDIRECT --to-ports "$target"
         change_ip6t_rule_best_effort add nat PREROUTING -p udp --dport "$redir" -m comment --comment "$TSUBASA_TAG" \
@@ -1528,6 +2097,7 @@ cns_firewall() {
     IFS=',' read -r -a ports <<< "$ports_csv"
     for p in "${ports[@]}"; do
         ufw_proto_rule "$action" tcp "$p" "$CNS_TAG"
+        firewalld_proto_rule "$action" tcp "$p"
         change_ipt_rule "$action" filter INPUT -p tcp --dport "$p" -m comment --comment "$CNS_TAG" -j ACCEPT
         change_ip6t_rule_best_effort "$action" filter INPUT -p tcp --dport "$p" -m comment --comment "$CNS_TAG" -j ACCEPT
     done
@@ -1541,6 +2111,13 @@ reuse_tsubasa_port_from_env() {
     local line raw="" saved="" start end i seen=0
     tsubasa_saved_range=""
     tsubasa_saved_obfs=0
+    tsubasa_saved_obfs_prefix=""
+    tsubasa_saved_transport=""
+    tsubasa_saved_look=""
+    tsubasa_saved_look_site=""
+    tsubasa_saved_tun_addr=""
+    tsubasa_saved_max_rate=""
+    tsubasa_saved_conn_window=""
     local invalid="旧 Tsubasa 配置的监听端口无法识别，请用 --tsubasa-port 明确指定"
     local -a words=()
 
@@ -1567,6 +2144,34 @@ reuse_tsubasa_port_from_env() {
             -listen=*) saved=${words[i]#-listen=} ;;
             -obfs|-obfs=true) tsubasa_saved_obfs=1 ;;
             -obfs=false) tsubasa_saved_obfs=0 ;;
+            -obfs-prefix)
+                i=$((i + 1))
+                tsubasa_saved_obfs_prefix=${words[i]-} ;;
+            -obfs-prefix=*) tsubasa_saved_obfs_prefix=${words[i]#-obfs-prefix=} ;;
+            -transport)
+                i=$((i + 1))
+                tsubasa_saved_transport=${words[i]-} ;;
+            -transport=*) tsubasa_saved_transport=${words[i]#-transport=} ;;
+            -look)
+                i=$((i + 1))
+                tsubasa_saved_look=${words[i]-} ;;
+            -look=*) tsubasa_saved_look=${words[i]#-look=} ;;
+            -look-site)
+                i=$((i + 1))
+                tsubasa_saved_look_site=${words[i]-} ;;
+            -look-site=*) tsubasa_saved_look_site=${words[i]#-look-site=} ;;
+            -tun-addr)
+                i=$((i + 1))
+                tsubasa_saved_tun_addr=${words[i]-} ;;
+            -tun-addr=*) tsubasa_saved_tun_addr=${words[i]#-tun-addr=} ;;
+            -max-rate)
+                i=$((i + 1))
+                tsubasa_saved_max_rate=${words[i]-} ;;
+            -max-rate=*) tsubasa_saved_max_rate=${words[i]#-max-rate=} ;;
+            -conn-window)
+                i=$((i + 1))
+                tsubasa_saved_conn_window=${words[i]-} ;;
+            -conn-window=*) tsubasa_saved_conn_window=${words[i]#-conn-window=} ;;
         esac
     done
 
@@ -1588,10 +2193,21 @@ reuse_tsubasa_port_from_env() {
     else
         die "$invalid"
     fi
+
+    if [[ $tsubasa_saved_look == "quic" ]]; then
+        tsubasa_saved_obfs=1
+    fi
+    if [[ -z $tsubasa_saved_range ]]; then
+        local meta_hop=""
+        meta_hop=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_HOP 2>/dev/null || printf '')
+        if [[ $meta_hop =~ ^[0-9]{1,5}-[0-9]{1,5}$ ]]; then
+            tsubasa_saved_range=$meta_hop
+        fi
+    fi
 }
 
 read_tsubasa_config() {
-    local line prefix='Description=tsubasa TUN VPN (' candidate lo hi
+    local line prefix='Description=tsubasa TUN VPN (' candidate lo hi val=""
     [[ -f $TSUBASA_ENV_FILE ]] || die "未找到 Tsubasa 配置（$TSUBASA_ENV_FILE）"
 
     tsubasa_port=""
@@ -1599,6 +2215,14 @@ read_tsubasa_config() {
     tsubasa_saved_range=""
     tsubasa_saved_obfs=0
     tsubasa_name="tsubasa"
+    tsubasa_transport="udp"
+    tsubasa_look="auto"
+    tsubasa_look_site=""
+    tsubasa_obfs_prefix="none"
+    tsubasa_tun_addr="10.9.0.1/24"
+    tsubasa_wan_if=""
+    tsubasa_max_rate=""
+    tsubasa_conn_window=""
 
     load_tsubasa_firewall
     tsubasa_password=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_PASSWORD) || die "无法读取 Tsubasa 密码，请检查 $TSUBASA_ENV_FILE"
@@ -1610,13 +2234,40 @@ read_tsubasa_config() {
     tsubasa_client_port=$tsubasa_port
     tsubasa_client_range=$tsubasa_saved_range
     tsubasa_obfs=$tsubasa_saved_obfs
+    if [[ -n $tsubasa_saved_transport ]]; then tsubasa_transport=$tsubasa_saved_transport; fi
+    if [[ -n $tsubasa_saved_look ]]; then tsubasa_look=$tsubasa_saved_look; fi
+    if [[ -n $tsubasa_saved_look_site ]]; then tsubasa_look_site=$tsubasa_saved_look_site; fi
+    if [[ -n $tsubasa_saved_obfs_prefix ]]; then tsubasa_obfs_prefix=$tsubasa_saved_obfs_prefix; fi
+    if [[ -n $tsubasa_saved_tun_addr ]]; then tsubasa_tun_addr=$tsubasa_saved_tun_addr; fi
+    if [[ -n $tsubasa_saved_max_rate ]]; then tsubasa_max_rate=$tsubasa_saved_max_rate; fi
+    if [[ -n $tsubasa_saved_conn_window ]]; then tsubasa_conn_window=$tsubasa_saved_conn_window; fi
+
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_NAME 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_name=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_TRANSPORT 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_transport=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_LOOK 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_look=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_LOOK_SITE 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_look_site=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_OBFS_PREFIX 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_obfs_prefix=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_TUN_ADDR 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_tun_addr=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_WAN_IF 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_wan_if=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_MAX_RATE 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_max_rate=$val; fi
+    val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_CONN_WINDOW 2>/dev/null || printf '')
+    if [[ -n $val ]]; then tsubasa_conn_window=$val; fi
+    if [[ $tsubasa_look == "quic" ]]; then tsubasa_obfs=1; fi
 
     if [[ $old_tsubasa_redirect != "-" ]]; then
         lo=${old_tsubasa_redirect%:*}
         hi=${old_tsubasa_redirect#*:}
         valid_port "$lo" && valid_port "$hi" && (( 10#$lo < 10#$hi )) || \
             die "Tsubasa 防火墙跳跃段无效：$TSUBASA_FW_FILE"
-        [[ -z $tsubasa_saved_range ]] && (( 10#$old_tsubasa_port == tsubasa_port )) || \
+        [[ -z $tsubasa_saved_range || $tsubasa_saved_range == "$lo-$hi" ]] && (( 10#$old_tsubasa_port == tsubasa_port )) || \
             die "Tsubasa 防火墙转发目标与监听配置不一致"
         lo=$((10#$lo))
         hi=$((10#$hi))
@@ -1626,7 +2277,7 @@ read_tsubasa_config() {
         fi
     fi
 
-    if [[ -r $TSUBASA_UNIT ]]; then
+    if [[ $tsubasa_name == "tsubasa" && -r $TSUBASA_UNIT ]]; then
         while IFS= read -r line || [[ -n $line ]]; do
             if [[ $line == "$prefix"*')' ]]; then
                 candidate=${line#"$prefix"}
@@ -1818,7 +2469,11 @@ refresh_and_print_exports() {
     local has_tsubasa=0 has_cns=0
     local all_links="" all_yaml=""
     local backup_links="" backup_yaml=""
-    local tsubasa_link="" tsubasa_yaml=""
+    local tsubasa_link="" tsubasa_yaml="" tsubasa_yamabiko_link="" tsubasa_yamabiko_backup=""
+    local yamabiko_link_file="$TSUBASA_YAMABIKO_LINK_FILE"
+    if [[ $TSUBASA_LINK_FILE != "$TSUBASA_CONF/client-link.txt" && $TSUBASA_YAMABIKO_LINK_FILE == "$TSUBASA_CONF/yamabiko-link.txt" ]]; then
+        yamabiko_link_file="$(dirname "$TSUBASA_LINK_FILE")/yamabiko-link.txt"
+    fi
     local cns_links="" cns_yaml="" cns_dual_links="" dual_saved=0
 
     if is_tsubasa_installed; then
@@ -1866,20 +2521,31 @@ refresh_and_print_exports() {
             if [[ -n $backup_host ]]; then
                 printf '  备用地址（%s）：%s\n' "$backup_family" "$backup_host"
             fi
-            printf '  入口端口（UDP）：%s\n' "$tsubasa_client_port"
+            printf '  入口端口（%s）：%s\n' "$( [[ $tsubasa_transport == udp ]] && printf 'UDP' || printf '%s' "${tsubasa_transport^^}" )" "$tsubasa_client_port"
             if [[ -n $tsubasa_client_range ]]; then
                 printf '  Port Range：%s（Port Hop Seconds：%s）\n' "$tsubasa_client_range" "$hop"
             fi
-            printf '  FEC：开 | Obfs：%s | Paths：4\n' "$ob_text"
+            printf '  传输：%s | 拟态：%s%s | TUN：%s\n' \
+                "$tsubasa_transport" "$tsubasa_look" "${tsubasa_look_site:+ (回落 $tsubasa_look_site)}" "$tsubasa_tun_addr"
+            printf '  FEC：开 | Obfs：%s | 多客户端(-multi)：开 | Paths：4\n' "$ob_text"
             printf '  密码：%s\n' "$tsubasa_password"
         fi
 
         if [[ -n $host ]]; then
             tsubasa_link=$(build_tsubasa_link "$host" "$tsubasa_client_port" "$tsubasa_name" \
                 "$tsubasa_password" "$tsubasa_obfs" "$tsubasa_client_range" "$hop")
+            tsubasa_yamabiko_link=$(build_yamabiko_link "$host" "$tsubasa_client_port" "$tsubasa_name" \
+                "$tsubasa_password" "$tsubasa_obfs" "$tsubasa_client_range" "$tsubasa_look" \
+                "$tsubasa_look_site" "$tsubasa_transport" "$tsubasa_obfs_prefix")
+            if [[ -n $backup_host ]]; then
+                tsubasa_yamabiko_backup=$(build_yamabiko_link "$backup_host" "$tsubasa_client_port" "$tsubasa_name" \
+                    "$tsubasa_password" "$tsubasa_obfs" "$tsubasa_client_range" "$tsubasa_look" \
+                    "$tsubasa_look_site" "$tsubasa_transport" "$tsubasa_obfs_prefix")
+            fi
             tsubasa_yaml=$(render_tsubasa_yaml_entry "$host" "$tsubasa_client_port" "$tsubasa_name" \
                 "$tsubasa_password" "$tsubasa_obfs" "$tsubasa_client_range" "$hop")
             atomic_write_secret_file "$TSUBASA_LINK_FILE" "$tsubasa_link"$'\n' || true
+            atomic_write_secret_file "$yamabiko_link_file" "$tsubasa_yamabiko_link"$'\n' || true
             atomic_write_secret_file "$TSUBASA_YAML_FILE" $'proxies:\n'"$tsubasa_yaml" || true
         fi
     fi
@@ -1992,6 +2658,13 @@ refresh_and_print_exports() {
         fi
     fi
     printf '\n=== 首要导入链接（%s，NekoBox-Tsubasa / 喵喵屋 通用，含密码请勿外发）===\n%s' "$primary_family" "$all_links"
+    if [[ -n $tsubasa_yamabiko_link ]]; then
+        printf '\n=== Tsubasa Yamabiko 导入链接（%s，已保存到 %s，含密码请勿外发）===\n%s\n' \
+            "$primary_family" "$yamabiko_link_file" "$tsubasa_yamabiko_link"
+        if [[ -n $tsubasa_yamabiko_backup ]]; then
+            printf '备用 Yamabiko 链接（%s）：%s\n' "$backup_family" "$tsubasa_yamabiko_backup"
+        fi
+    fi
     printf '\n=== 首要 mihomo (Clash) YAML 节点片段（%s，已保存到 %s）===\n%s' "$primary_family" "$BUNDLE_YAML_FILE" "$all_yaml"
     if [[ -n $backup_host ]]; then
         printf '\n=== 备用导入链接（%s）===\n%s' "$backup_family" "$backup_links"
@@ -2005,19 +2678,234 @@ refresh_and_print_exports() {
     fi
 }
 
-# ===== Tsubasa 部署与卸载 =====
+# ===== Tsubasa 部署、巡检与卸载 =====
+check_tsubasa_protocol_upgrade_guard() {
+    local old_bin=$1 new_bin=$2
+    [[ -x $old_bin && -x $new_bin ]] || return 0
+    local old_ver new_ver old_proto new_proto
+    old_ver=$("$old_bin" -version 2>&1 || true)
+    new_ver=$("$new_bin" -version 2>&1 || true)
+    old_proto=$(detect_tsubasa_wire_protocol "$old_ver")
+    new_proto=$(detect_tsubasa_wire_protocol "$new_ver")
+    if [[ -n $old_proto && -n $new_proto && $old_proto != "$new_proto" ]] && (( !tsubasa_allow_proto_upgrade )); then
+        die "检测到 Tsubasa Wire Protocol 跨代变更（v${old_proto} -> v${new_proto}），旧版客户端将无法连接。确认全部客户端可同步升级后，请附带 --allow-protocol-upgrade 重试。"
+    fi
+}
+
+verify_tsubasa_deployment() {
+    local listen=$1 use_nft_hop=$2
+    local i tun_up=0 tun_addrs=""
+    for ((i = 0; i < 8; i = i + 1)); do
+        if ! systemctl is-active --quiet "$TSUBASA_SERVICE"; then
+            journalctl -u "$TSUBASA_SERVICE" -n 50 --no-pager >&2 || true
+            die "$TSUBASA_SERVICE 启动失败，请检查上方日志"
+        fi
+        tun_addrs=$(ip -o addr show dev tsub0 2>/dev/null | awk '{print $4}' | tr '\n' ' ' | sed 's/ $//') || tun_addrs=""
+        if [[ -n $tun_addrs ]]; then
+            tun_up=1
+            break
+        fi
+        sleep 1
+    done
+    if ! systemctl is-active --quiet "$TSUBASA_SERVICE"; then
+        journalctl -u "$TSUBASA_SERVICE" -n 50 --no-pager >&2 || true
+        die "$TSUBASA_SERVICE 启动失败，请检查上方日志"
+    fi
+    if (( tun_up )); then
+        info "验收通过：tsub0 已就绪（$tun_addrs）"
+    else
+        warn "tsubasa-tun 服务已启动，但 8 秒内未检测到 tsub0 地址，请运行 --status 排查日志。"
+    fi
+    if [[ -S $TSUBASA_CONTROL_SOCK ]]; then
+        info "验收通过：控制面 Unix Socket 已就绪（$TSUBASA_CONTROL_SOCK）"
+    fi
+    if (( use_nft_hop )); then
+        if systemctl is-active --quiet "$TSUBASA_HOP_SERVICE"; then
+            info "验收通过：$TSUBASA_HOP_SERVICE（nftables 持久化端口跳跃）运行正常"
+        else
+            warn "$TSUBASA_HOP_SERVICE 未处于 active 状态，请运行 --status 检查 nft 规则。"
+        fi
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        if ! ss -ulnp 2>/dev/null | grep -q 'tsubasa-tun' && ! ss -tlnp 2>/dev/null | grep -q 'tsubasa-tun'; then
+            warn "ss 未检出 tsubasa-tun 监听套接字（$listen），请结合 journalctl 检查。"
+        fi
+    fi
+}
+
+show_status() {
+    local t_state c_state s_state ver_str tun_addrs gomem_val
+    printf '\n=== Tsubasa + CNS 服务端运行状态巡检 ===\n'
+
+    if is_tsubasa_installed; then
+        read_tsubasa_config
+        t_state=$(systemctl is-active "$TSUBASA_SERVICE" 2>/dev/null || printf 'inactive')
+        ver_str="unknown"
+        if [[ -x $TSUBASA_BIN ]]; then
+            ver_str=$("$TSUBASA_BIN" -version 2>&1 | head -n 1 || printf 'unknown')
+        fi
+        gomem_val=$(kv_read_value "$TSUBASA_ENV_FILE" GOMEMLIMIT 2>/dev/null || printf '默认')
+        printf '\n[Tsubasa]\n'
+        printf '  服务状态   ：%s（%s）\n' "$t_state" "$TSUBASA_SERVICE"
+        printf '  二进制版本 ：%s\n' "$ver_str"
+        printf '  入口 / 跳跃：%s / %s（传输：%s，拟态：%s%s）\n' \
+            "$tsubasa_client_port" "${tsubasa_client_range:-关闭}" "$tsubasa_transport" "$tsubasa_look" \
+            "${tsubasa_look_site:+ -> $tsubasa_look_site}"
+        printf '  TUN / 网卡 ：%s / %s | GOMEMLIMIT：%s\n' \
+            "$tsubasa_tun_addr" "${tsubasa_wan_if:-auto}" "$gomem_val"
+        if command -v ip >/dev/null 2>&1; then
+            tun_addrs=$(ip -br addr show dev tsub0 2>/dev/null || printf '未创建')
+            printf '  tsub0 网卡 ：%s\n' "$tun_addrs"
+        fi
+        if [[ -S $TSUBASA_CONTROL_SOCK ]] && command -v curl >/dev/null 2>&1; then
+            local users_out flows_out
+            users_out=$(curl -fsS --max-time 2 --unix-socket "$TSUBASA_CONTROL_SOCK" http://localhost/v1/users 2>/dev/null || printf '')
+            flows_out=$(curl -fsS --max-time 2 --unix-socket "$TSUBASA_CONTROL_SOCK" http://localhost/v1/flows 2>/dev/null || printf '')
+            if [[ -n $users_out ]]; then
+                printf '  控制面用户 ：%s\n' "$(printf '%s' "$users_out" | tr '\n' ' ')"
+            fi
+            if [[ -n $flows_out ]]; then
+                printf '  活动流数量 ：%s 行\n' "$(printf '%s\n' "$flows_out" | grep -c . || printf '0')"
+            fi
+        fi
+        if [[ -f $TSUBASA_HOP_UNIT ]] || systemctl is-active --quiet "$TSUBASA_HOP_SERVICE" 2>/dev/null; then
+            local hop_state
+            hop_state=$(systemctl is-active "$TSUBASA_HOP_SERVICE" 2>/dev/null || printf 'inactive')
+            printf '  端口跳跃服务：%s（%s）\n' "$hop_state" "$TSUBASA_HOP_SERVICE"
+            if command -v nft >/dev/null 2>&1; then
+                local fam nft_out
+                for fam in inet ip ip6; do
+                    nft_out=$(nft list table "$fam" tsubasa_hop 2>/dev/null || true)
+                    if [[ -n $nft_out ]]; then
+                        printf '  nft (%s tsubasa_hop)：\n%s\n' "$fam" "$nft_out"
+                    fi
+                done
+            fi
+        fi
+    else
+        printf '\n[Tsubasa] 未安装\n'
+    fi
+
+    if is_cns_installed; then
+        read_cns_config
+        c_state=$(systemctl is-active "$CNS_SERVICE" 2>/dev/null || printf 'inactive')
+        printf '\n[CNS]\n'
+        printf '  服务状态   ：%s（%s）\n' "$c_state" "$CNS_SERVICE"
+        printf '  TCP 端口   ：%s%s\n' "$cns_ports" "${cns_tls_ports:+ | TLS: $cns_tls_ports}"
+    else
+        printf '\n[CNS] 未安装\n'
+    fi
+
+    if command -v ss >/dev/null 2>&1; then
+        printf '\n[监听套接字]\n'
+        ss -tulnp 2>/dev/null | grep -E 'tsubasa-tun|cns-server' || printf '  （未检出监听套接字）\n'
+    fi
+
+    printf '\n[系统资源与调优]\n'
+    if [[ -f $SYSCTL_TUNE_FILE ]]; then
+        s_state="已启用（$SYSCTL_TUNE_FILE）"
+    else
+        s_state="未启用"
+    fi
+    printf '  内核调优   ：%s\n' "$s_state"
+    if command -v free >/dev/null 2>&1; then
+        free -h 2>/dev/null | sed 's/^/  /'
+    fi
+    if command -v swapon >/dev/null 2>&1; then
+        local sw
+        sw=$(swapon --show 2>/dev/null || true)
+        if [[ -n $sw ]]; then
+            printf '  Swap / ZRAM：\n'
+            printf '%s\n' "$sw" | sed 's/^/  /'
+        fi
+    fi
+
+    if is_tsubasa_installed && command -v journalctl >/dev/null 2>&1; then
+        printf '\n[Tsubasa 最近 15 行日志]\n'
+        journalctl -u "$TSUBASA_SERVICE" -n 15 --no-pager 2>/dev/null | sed 's/^/  /' || true
+    fi
+}
+
 deploy_tsubasa() {
-    validate_tsubasa_options
+    if (( !tsubasa_password_given && !tsubasa_reset_psk )) && [[ -n ${TSUBASA_PSK:-} ]]; then
+        tsubasa_password=$TSUBASA_PSK
+        tsubasa_password_given=1
+    fi
+
     load_tsubasa_firewall
+
+    # 已有部署原地升级/重配时，未显式覆盖的参数默认继承旧配置
+    if [[ -f $TSUBASA_ENV_FILE ]]; then
+        local cur_val=""
+        if [[ -z $tsubasa_port ]]; then
+            reuse_tsubasa_port_from_env
+        else
+            local keep_port=$tsubasa_port
+            reuse_tsubasa_port_from_env
+            tsubasa_port=$keep_port
+        fi
+        if (( !tsubasa_range_given )); then
+            if [[ -n $tsubasa_saved_range ]]; then
+                tsubasa_range_arg=$tsubasa_saved_range
+            elif [[ $old_tsubasa_redirect != "-" ]]; then
+                tsubasa_range_arg=${old_tsubasa_redirect/:/-}
+            fi
+        fi
+        if (( !tsubasa_obfs_given )); then
+            tsubasa_obfs=$tsubasa_saved_obfs
+        fi
+        if (( !tsubasa_name_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_NAME 2>/dev/null || printf '')
+            if [[ -n $cur_val ]]; then tsubasa_name=$cur_val; fi
+        fi
+        if (( !tsubasa_transport_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_TRANSPORT 2>/dev/null || printf '')
+            cur_val=${cur_val:-$tsubasa_saved_transport}
+            if [[ -n $cur_val ]]; then tsubasa_transport=$cur_val; fi
+        fi
+        if (( !tsubasa_look_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_LOOK 2>/dev/null || printf '')
+            cur_val=${cur_val:-$tsubasa_saved_look}
+            if [[ -n $cur_val ]]; then tsubasa_look=$cur_val; fi
+        fi
+        if (( !tsubasa_look_site_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_LOOK_SITE 2>/dev/null || printf '')
+            cur_val=${cur_val:-$tsubasa_saved_look_site}
+            if [[ -n $cur_val ]]; then tsubasa_look_site=$cur_val; fi
+        fi
+        if (( !tsubasa_obfs_prefix_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_OBFS_PREFIX 2>/dev/null || printf '')
+            cur_val=${cur_val:-$tsubasa_saved_obfs_prefix}
+            if [[ -n $cur_val ]]; then tsubasa_obfs_prefix=$cur_val; fi
+        fi
+        if (( !tsubasa_tun_addr_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_TUN_ADDR 2>/dev/null || printf '')
+            cur_val=${cur_val:-$tsubasa_saved_tun_addr}
+            if [[ -n $cur_val ]]; then tsubasa_tun_addr=$cur_val; fi
+        fi
+        if (( !tsubasa_wan_if_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_WAN_IF 2>/dev/null || printf '')
+            if [[ -n $cur_val ]]; then tsubasa_wan_if=$cur_val; fi
+        fi
+        if (( !tsubasa_max_rate_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_MAX_RATE 2>/dev/null || printf '')
+            cur_val=${cur_val:-$tsubasa_saved_max_rate}
+            if [[ -n $cur_val ]]; then tsubasa_max_rate=$cur_val; fi
+        fi
+        if (( !tsubasa_conn_window_given )); then
+            cur_val=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_CONN_WINDOW 2>/dev/null || printf '')
+            cur_val=${cur_val:-$tsubasa_saved_conn_window}
+            if [[ -n $cur_val ]]; then tsubasa_conn_window=$cur_val; fi
+        fi
+    fi
+
+    validate_tsubasa_options
 
     for cmd in ip iptables mktemp install journalctl base64 od; do need "$cmd"; done
     [[ -c /dev/net/tun ]] || die "缺少 /dev/net/tun；请在系统或容器面板启用 TUN"
 
-    if [[ -z $tsubasa_port && -f $TSUBASA_ENV_FILE ]]; then
-        reuse_tsubasa_port_from_env
-    fi
     if (( !tsubasa_password_given )); then
-        if [[ -f $TSUBASA_ENV_FILE ]]; then
+        if (( !tsubasa_reset_psk )) && [[ -f $TSUBASA_ENV_FILE ]]; then
             tsubasa_password=$(kv_read_value "$TSUBASA_ENV_FILE" TSUBASA_PASSWORD || printf '')
         fi
         if [[ -z $tsubasa_password ]]; then
@@ -2027,10 +2915,16 @@ deploy_tsubasa() {
 
     ensure_work_dir
     fetch_tsubasa_binary "$work/tsubasa-tun"
+    chmod 755 "$work/tsubasa-tun"
+    check_tsubasa_protocol_upgrade_guard "$TSUBASA_BIN" "$work/tsubasa-tun"
 
     if [[ -z $tsubasa_port ]]; then
         tsubasa_port=$(pick_random_port_proto udp)
     fi
+    if [[ -z $tsubasa_wan_if ]]; then
+        tsubasa_wan_if=$(detect_wan_if)
+    fi
+
     tsubasa_client_port=$tsubasa_port
     local listen=$tsubasa_port input=$tsubasa_port
     if [[ -n $tsubasa_client_range ]]; then
@@ -2042,12 +2936,91 @@ deploy_tsubasa() {
         fi
     fi
 
-    local obfs_flag="-obfs"
-    if (( !tsubasa_obfs )); then obfs_flag="-obfs=false"; fi
-    local flags="-mode server -listen :$listen -tun-addr 10.9.0.1/24 -gateway -fec $obfs_flag -streams -v"
+    local tcp_spec="-"
+    if [[ $tsubasa_transport == "faketcp" || $tsubasa_transport == "auto" ]]; then
+        tcp_spec=$input
+    fi
+
+    local bin_help=""
+    bin_help=$("$work/tsubasa-tun" -h 2>&1 || true)
+
+    local -a flag_args=(-mode server -listen ":$listen" -tun-addr "$tsubasa_tun_addr" -gateway -fec)
+    if printf '%s' "$bin_help" | grep -q -- '-multi'; then
+        flag_args+=(-multi)
+    fi
+    if [[ $tsubasa_look == "quic" ]]; then
+        printf '%s' "$bin_help" | grep -q -- '-look' || die "当前 tsubasa-tun 二进制不支持 -look quic，请升级至 v312.25+"
+        flag_args+=(-look quic)
+        if [[ -n $tsubasa_look_site ]]; then
+            printf '%s' "$bin_help" | grep -q -- '-look-site' || die "当前 tsubasa-tun 二进制不支持 -look-site"
+            flag_args+=(-look-site "$tsubasa_look_site")
+        fi
+        tsubasa_obfs=1
+    else
+        if (( tsubasa_obfs )); then
+            flag_args+=(-obfs)
+            if [[ $tsubasa_obfs_prefix != "none" ]] && printf '%s' "$bin_help" | grep -q -- '-obfs-prefix'; then
+                flag_args+=(-obfs-prefix "$tsubasa_obfs_prefix")
+            fi
+        else
+            flag_args+=(-obfs=false)
+        fi
+        if [[ -n $tsubasa_look_site ]]; then
+            printf '%s' "$bin_help" | grep -q -- '-look-site' || die "当前 tsubasa-tun 二进制不支持 -look-site"
+            flag_args+=(-look-site "$tsubasa_look_site")
+        fi
+    fi
+    if [[ $tsubasa_transport != "udp" ]]; then
+        printf '%s' "$bin_help" | grep -q -- '-transport' || die "当前 tsubasa-tun 二进制不支持 -transport $tsubasa_transport"
+        flag_args+=(-transport "$tsubasa_transport")
+    fi
+    flag_args+=(-streams)
+    if printf '%s' "$bin_help" | grep -q -- '-control'; then
+        flag_args+=(-control "unix:$TSUBASA_CONTROL_SOCK")
+    fi
+    if [[ -n $tsubasa_max_rate ]]; then
+        printf '%s' "$bin_help" | grep -q -- '-max-rate' || die "当前 tsubasa-tun 二进制不支持 -max-rate"
+        flag_args+=(-max-rate "$tsubasa_max_rate")
+    fi
+
+    local ram_mb ram_profile gomem gogc auto_cw low_ram eff_conn_window
+    ram_mb=$(get_host_ram_mb)
+    ram_profile=$(tsubasa_ram_tuning_profile "$ram_mb")
+    IFS='|' read -r gomem gogc auto_cw low_ram <<< "$ram_profile"
+    eff_conn_window=${tsubasa_conn_window:-$auto_cw}
+    if [[ -n $eff_conn_window ]]; then
+        if printf '%s' "$bin_help" | grep -q -- '-conn-window'; then
+            flag_args+=(-conn-window "$eff_conn_window")
+            if [[ -z $tsubasa_conn_window ]]; then
+                info "检测到小内存 VPS（${ram_mb} MiB RAM），自动启用 GOMEMLIMIT=${gomem}、GOGC=${gogc}、-conn-window ${eff_conn_window}"
+            fi
+        elif [[ -n $tsubasa_conn_window ]]; then
+            die "当前 tsubasa-tun 二进制不支持 -conn-window"
+        fi
+    fi
+    if (( low_ram )); then
+        configure_low_ram_swap "$ram_mb"
+    fi
+    flag_args+=(-v)
+
+    local flags="${flag_args[*]}"
+    local hop_meta="${tsubasa_client_range:-none}"
     {
         kv_encode_line TSUBASA_PASSWORD "$tsubasa_password"
+        printf 'GOMEMLIMIT=%s\n' "$gomem"
+        printf 'GOGC=%s\n' "$gogc"
         printf 'TSUBASA_FLAGS=%s\n' "$flags"
+        kv_encode_line TSUBASA_NAME "$tsubasa_name"
+        kv_encode_line TSUBASA_PORT "$tsubasa_port"
+        kv_encode_line TSUBASA_HOP "$hop_meta"
+        kv_encode_line TSUBASA_TRANSPORT "$tsubasa_transport"
+        kv_encode_line TSUBASA_LOOK "$tsubasa_look"
+        kv_encode_line TSUBASA_LOOK_SITE "$tsubasa_look_site"
+        kv_encode_line TSUBASA_OBFS_PREFIX "$tsubasa_obfs_prefix"
+        kv_encode_line TSUBASA_TUN_ADDR "$tsubasa_tun_addr"
+        kv_encode_line TSUBASA_WAN_IF "$tsubasa_wan_if"
+        kv_encode_line TSUBASA_MAX_RATE "$tsubasa_max_rate"
+        kv_encode_line TSUBASA_CONN_WINDOW "$tsubasa_conn_window"
     } > "$work/tun.env"
 
     local caps="CAP_NET_ADMIN CAP_NET_RAW"
@@ -2064,7 +3037,10 @@ Wants=network-online.target
 [Service]
 Type=exec
 EnvironmentFile=/etc/tsubasa/tun.env
+RuntimeDirectory=tsubasa
+RuntimeDirectoryMode=0750
 ExecStart=/usr/local/bin/tsubasa-tun $TSUBASA_FLAGS
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM
@@ -2095,26 +3071,51 @@ EOF
     if [[ -f $TSUBASA_UNIT ]] || systemctl is-active --quiet "$TSUBASA_SERVICE"; then
         systemctl stop "$TSUBASA_SERVICE" || die "无法停止旧服务 $TSUBASA_SERVICE"
     fi
-    if [[ -n $old_tsubasa_input && ( $old_tsubasa_input != "$input" || $old_tsubasa_redirect != "$tsubasa_redirect" || $old_tsubasa_port != "$tsubasa_port" ) ]]; then
-        tsubasa_firewall delete "$old_tsubasa_input" "$old_tsubasa_redirect" "$old_tsubasa_port"
+    if [[ -n $old_tsubasa_input && ( $old_tsubasa_input != "$input" || $old_tsubasa_redirect != "$tsubasa_redirect" || $old_tsubasa_port != "$tsubasa_port" || ${old_tsubasa_tcp:-} != "${tcp_spec#-}" || ${old_tsubasa_wan_if:-} != "${tsubasa_wan_if:-}" ) ]]; then
+        tsubasa_firewall delete "$old_tsubasa_input" "$old_tsubasa_redirect" "$old_tsubasa_port" "$old_tsubasa_tcp" "$old_tsubasa_wan_if" 0
     fi
 
     install -o root -g root -m 755 "$work/tsubasa-tun" "$TSUBASA_BIN"
+    if [[ -d $work/tsubasa-docs ]] && ls -A "$work/tsubasa-docs" >/dev/null 2>&1; then
+        mkdir -p "$TSUBASA_DOC_DIR"
+        local df
+        for df in "$work"/tsubasa-docs/*; do
+            [[ -f $df ]] && install -o root -g root -m 644 "$df" "$TSUBASA_DOC_DIR/$(basename "$df")"
+        done
+    fi
     install -o root -g root -m 600 "$work/tun.env" "$TSUBASA_ENV_FILE"
     install -o root -g root -m 644 "$work/$TSUBASA_SERVICE" "$TSUBASA_UNIT"
-    printf '%s %s %s\n' "$input" "$tsubasa_redirect" "$tsubasa_port" > "$work/tsubasa.firewall"
+
+    local use_nft_hop=0
+    if [[ $tsubasa_redirect != "-" ]]; then
+        if configure_tsubasa_porthop_nft "$tsubasa_wan_if" "$tsubasa_client_range" "$tsubasa_port"; then
+            use_nft_hop=1
+            # 清理可能残留的旧版 iptables REDIRECT 规则，避免与 nftables 重复
+            change_ipt_rule delete nat PREROUTING -p udp --dport "$tsubasa_redirect" -m comment --comment "$TSUBASA_TAG" \
+                -j REDIRECT --to-ports "$tsubasa_port" 2>/dev/null || true
+            change_ip6t_rule_best_effort delete nat PREROUTING -p udp --dport "$tsubasa_redirect" -m comment --comment "$TSUBASA_TAG" \
+                -j REDIRECT --to-ports "$tsubasa_port" 2>/dev/null || true
+        else
+            warn "未能启用 nftables 端口跳跃，自动回退到 iptables/ip6tables NAT REDIRECT。"
+        fi
+    else
+        remove_tsubasa_porthop_nft
+    fi
+
+    printf '%s %s %s %s %s\n' "$input" "$tsubasa_redirect" "$tsubasa_port" "$tcp_spec" "${tsubasa_wan_if:--}" > "$work/tsubasa.firewall"
     install -o root -g root -m 600 "$work/tsubasa.firewall" "$TSUBASA_FW_FILE"
-    tsubasa_firewall add "$input" "$tsubasa_redirect" "$tsubasa_port"
+    tsubasa_firewall add "$input" "$tsubasa_redirect" "$tsubasa_port" "$tcp_spec" "$tsubasa_wan_if" "$use_nft_hop"
     persist_firewall
 
     systemctl daemon-reload || die "systemd daemon-reload 失败"
-    if ! { systemctl enable --now "$TSUBASA_SERVICE" && sleep 2 && systemctl is-active --quiet "$TSUBASA_SERVICE"; }; then
+    systemctl enable --now "$TSUBASA_SERVICE" || {
         journalctl -u "$TSUBASA_SERVICE" -n 50 --no-pager >&2 || true
         die "$TSUBASA_SERVICE 启动失败，请检查上方日志"
-    fi
-    info "Tsubasa 部署完成：$TSUBASA_SERVICE（active），实际监听 UDP $listen"
+    }
+    verify_tsubasa_deployment "$listen" "$use_nft_hop"
+    info "Tsubasa 部署完成：$TSUBASA_SERVICE（active），实际监听 ${tsubasa_transport^^} $listen"
     if [[ $tsubasa_redirect != "-" ]]; then
-        info "Tsubasa 对外跳跃段：UDP $tsubasa_client_range -> $tsubasa_port（IPv4 REDIRECT）"
+        info "Tsubasa 对外跳跃段：UDP $tsubasa_client_range -> $tsubasa_port（$( (( use_nft_hop )) && printf 'nftables 持久化' || printf 'iptables REDIRECT' )）"
     fi
 }
 
@@ -2125,14 +3126,30 @@ uninstall_tsubasa() {
     elif systemctl is-active --quiet "$TSUBASA_SERVICE"; then
         systemctl stop "$TSUBASA_SERVICE" || die "无法停止 $TSUBASA_SERVICE"
     fi
+    remove_tsubasa_porthop_nft
+    if [[ -f $TSUBASA_ZRAM_UNIT ]] || systemctl list-unit-files "$TSUBASA_ZRAM_SERVICE" >/dev/null 2>&1; then
+        systemctl disable --now "$TSUBASA_ZRAM_SERVICE" 2>/dev/null || true
+    fi
+    if swapon --show --noheadings 2>/dev/null | grep -q '/dev/zram0' && [[ -f $TSUBASA_ZRAM_SCRIPT ]]; then
+        swapoff /dev/zram0 2>/dev/null || true
+    fi
+    rm -f -- "$TSUBASA_ZRAM_UNIT" "$TSUBASA_ZRAM_SCRIPT"
+    if [[ -f $TSUBASA_SWAP_MARKER ]]; then
+        swapoff /swapfile 2>/dev/null || true
+        rm -f -- /swapfile "$TSUBASA_SWAP_MARKER"
+        if [[ -w /etc/fstab ]]; then
+            sed -i '\|^/swapfile[[:space:]]|d' /etc/fstab 2>/dev/null || true
+        fi
+    fi
     if [[ -n $old_tsubasa_input ]]; then
-        tsubasa_firewall delete "$old_tsubasa_input" "$old_tsubasa_redirect" "$old_tsubasa_port"
+        tsubasa_firewall delete "$old_tsubasa_input" "$old_tsubasa_redirect" "$old_tsubasa_port" "$old_tsubasa_tcp" "$old_tsubasa_wan_if" 0
         persist_firewall
     fi
+    rm -rf -- "$TSUBASA_DOC_DIR"
     rm -f -- "$TSUBASA_UNIT" "$TSUBASA_ENV_FILE" "$TSUBASA_BIN" "$TSUBASA_FW_FILE" \
-        "$TSUBASA_LINK_FILE" "$TSUBASA_YAML_FILE"
+        "$TSUBASA_LINK_FILE" "$TSUBASA_YAMABIKO_LINK_FILE" "$TSUBASA_YAML_FILE" "$TSUBASA_CONTROL_SOCK"
     systemctl daemon-reload
-    systemctl reset-failed "$TSUBASA_SERVICE" 2>/dev/null || true
+    systemctl reset-failed "$TSUBASA_SERVICE" "$TSUBASA_HOP_SERVICE" "$TSUBASA_ZRAM_SERVICE" 2>/dev/null || true
     info "Tsubasa 已卸载（已保留 $TSUBASA_CONF 下的历史 .bak-* 备份和日志）。"
 }
 
@@ -2263,6 +3280,7 @@ install_manager_cmd() {
        chown root:root "$tmp" && chmod 755 "$tmp" && mv -fT -- "$tmp" "$MANAGER_BIN"; then
         info "管理菜单：sudo tsubasa-cns-manage"
         info "查看链接：sudo tsubasa-cns-manage --show"
+        info "运行巡检：sudo tsubasa-cns-manage --status"
         info "导出 YAML：sudo tsubasa-cns-manage --export-yaml"
     else
         rm -f -- "$tmp"
@@ -2346,6 +3364,7 @@ prompt_tsubasa_config() {
                 tsubasa_port=""
                 tsubasa_port_given=0
                 tsubasa_range_arg=""
+                tsubasa_range_given=0
                 mode="随机固定单端口"
                 port_text="复用已有或自动随机"
                 break ;;
@@ -2356,6 +3375,7 @@ prompt_tsubasa_config() {
                         tsubasa_port=$((10#$answer))
                         tsubasa_port_given=1
                         tsubasa_range_arg="none"
+                        tsubasa_range_given=1
                         mode="指定固定端口"
                         port_text="$tsubasa_port"
                         break
@@ -2374,6 +3394,7 @@ prompt_tsubasa_config() {
                     printf '请输入 A-B，需满足 1 <= A < B <= 65535。\n' >&8
                 done
                 tsubasa_range_arg="$lo-$hi"
+                tsubasa_range_given=1
                 while :; do
                     menu_read "入口 UDP 端口（回车=$lo）："
                     answer=${answer:-$lo}
@@ -2399,6 +3420,7 @@ prompt_tsubasa_config() {
     while :; do
         menu_read 'Tsubasa 节点名称（回车=tsubasa）：'
         tsubasa_name=${answer:-tsubasa}
+        tsubasa_name_given=1
         [[ ! $tsubasa_name =~ [[:cntrl:]] ]] && break
         printf '节点名称不能含控制字符。\n' >&8
     done
@@ -2422,14 +3444,48 @@ prompt_tsubasa_config() {
     while :; do
         menu_read '开启 Tsubasa Obfs？[Y/n]：'
         case $answer in
-            ''|[yY]) tsubasa_obfs=1; obfs_text="开"; break ;;
-            [nN]) tsubasa_obfs=0; obfs_text="关"; break ;;
+            ''|[yY]) tsubasa_obfs=1; tsubasa_obfs_given=1; obfs_text="开"; break ;;
+            [nN]) tsubasa_obfs=0; tsubasa_obfs_given=1; obfs_text="关"; break ;;
             *) printf '请输入 y 或 n。\n' >&8 ;;
         esac
     done
 
-    printf '  [Tsubasa 摘要] 模式：%s | 端口：%s | 名称：%s | Obfs：%s | 密码：%s\n' \
-        "$mode" "$port_text" "$tsubasa_name" "$obfs_text" "$pw_text" >&8
+    while :; do
+        menu_read '底层传输模式 [1=udp(默认) / 2=auto(UDP+FakeTCP共存) / 3=faketcp，回车=1]：'
+        case ${answer:-1} in
+            1) tsubasa_transport="udp"; tsubasa_transport_given=1; break ;;
+            2) tsubasa_transport="auto"; tsubasa_transport_given=1; break ;;
+            3) tsubasa_transport="faketcp"; tsubasa_transport_given=1; break ;;
+            *) printf '请选择 1、2 或 3。\n' >&8 ;;
+        esac
+    done
+
+    while :; do
+        menu_read '拟态模式 [1=auto(v312.25自动识别，默认) / 2=quic(浏览器QUIC拟态)，回车=1]：'
+        case ${answer:-1} in
+            1) tsubasa_look="auto"; tsubasa_look_given=1; break ;;
+            2) tsubasa_look="quic"; tsubasa_look_given=1; break ;;
+            *) printf '请选择 1 或 2。\n' >&8 ;;
+        esac
+    done
+
+    while :; do
+        menu_read '主动探测回落站点 host:port（可选，如 www.cloudflare.com:443；回车留空）：'
+        if [[ -z $answer ]]; then
+            tsubasa_look_site=""
+            tsubasa_look_site_given=1
+            break
+        elif valid_host_port "$answer"; then
+            tsubasa_look_site=$answer
+            tsubasa_look_site_given=1
+            break
+        fi
+        printf '请输入有效的 host:port 格式（例如 www.cloudflare.com:443）。\n' >&8
+    done
+
+    printf '  [Tsubasa 摘要] 模式：%s | 端口：%s | 传输：%s | 拟态：%s%s | 名称：%s | Obfs：%s | 密码：%s\n' \
+        "$mode" "$port_text" "$tsubasa_transport" "$tsubasa_look" "${tsubasa_look_site:+ ($tsubasa_look_site)}" \
+        "$tsubasa_name" "$obfs_text" "$pw_text" >&8
 }
 
 prompt_cns_config() {
@@ -2689,9 +3745,9 @@ rotate_cns_password() {
 tsubasa_submenu() {
     local answer
     printf '\n--- Tsubasa 子菜单 ---\n' >&8
-    printf '%s\n' '  1) 部署 / 修改配置（含端口与跳跃段）' '  2) 仅更换密码' \
-        '  3) 重启 Tsubasa' '  4) 查看最近 100 行日志' '  5) 单独卸载 Tsubasa' '  0) 返回' >&8
-    menu_read '选择 [0–5]：'
+    printf '%s\n' '  1) 部署 / 修改配置（含端口、跳跃段、传输与拟态）' '  2) 仅更换密码' \
+        '  3) 重启 Tsubasa' '  4) 查看运行状态巡检（tsub0/控制面/跳跃计数）' '  5) 查看最近 100 行日志' '  6) 单独卸载 Tsubasa' '  0) 返回' >&8
+    menu_read '选择 [0–6]：'
     case $answer in
         1) target_only="tsubasa"; prompt_tsubasa_config; run_deploy_target 0 ;;
         2) rotate_tsubasa_password ;;
@@ -2699,8 +3755,9 @@ tsubasa_submenu() {
             lock_deployment
             systemctl restart "$TSUBASA_SERVICE"
             systemctl --no-pager status "$TSUBASA_SERVICE" ;;
-        4) journalctl -u "$TSUBASA_SERVICE" -n 100 --no-pager ;;
-        5)
+        4) show_status ;;
+        5) journalctl -u "$TSUBASA_SERVICE" -n 100 --no-pager ;;
+        6)
             menu_read '确认卸载 Tsubasa？输入 UNINSTALL 执行：'
             [[ $answer == "UNINSTALL" ]] || return 0
             run_uninstall_target tsubasa 0 ;;
@@ -2833,6 +3890,11 @@ main() {
         (( EUID == 0 )) || die "查看配置需要 root"
         lock_files
         refresh_and_print_exports 0
+        exit 0
+    fi
+    if (( status_mode )); then
+        (( EUID == 0 )) || die "查看运行状态需要 root"
+        show_status
         exit 0
     fi
     if (( export_yaml_mode )); then

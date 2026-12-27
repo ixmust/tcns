@@ -7,7 +7,10 @@ Wants=network-online.target
 [Service]
 Type=exec
 EnvironmentFile=/etc/tsubasa/tun.env
+RuntimeDirectory=tsubasa
+RuntimeDirectoryMode=0750
 ExecStart=/usr/local/bin/tsubasa-tun $TSUBASA_FLAGS
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM

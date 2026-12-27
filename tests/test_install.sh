@@ -97,6 +97,11 @@ assert_contains "$help_out" "--tsubasa-bin" "--help documents --tsubasa-bin"
 assert_contains "$help_out" "--cns-bin" "--help documents --cns-bin"
 assert_contains "$help_out" "--ip-prefer" "--help documents --ip-prefer"
 assert_contains "$help_out" "fallback_ipv4" "--help describes automatic CNS dual-stack links"
+assert_contains "$help_out" "--status" "--help documents --status"
+assert_contains "$help_out" "--tsubasa-transport" "--help documents --tsubasa-transport"
+assert_contains "$help_out" "--tsubasa-look-site" "--help documents --tsubasa-look-site"
+assert_contains "$help_out" "--tsubasa-tun-addr" "--help documents --tsubasa-tun-addr"
+assert_contains "$help_out" "--allow-protocol-upgrade" "--help documents --allow-protocol-upgrade"
 
 # 2. 参数推断与互斥边界测试
 run_subtest "infer --only tsubasa when only tsubasa flags given" bash -c '
@@ -471,6 +476,126 @@ reuse_tsubasa_port_from_env
 assert_eq "$tsubasa_port" "30003" "reuse existing entry port inside small hopping range"
 assert_eq "$tsubasa_saved_range" "30000-30007" "reuse existing hopping range"
 assert_eq "$tsubasa_saved_obfs" "0" "reuse existing -obfs=false state"
+
+# 8. 新增 Tsubasa 高级部署能力单元测试（yamabiko-slugger / v312.25 对齐）
+assert_fails "reject --status + --show" parse_args --status --show
+assert_fails "reject --status + --tsubasa-port" parse_args --status --tsubasa-port 30000
+assert_fails "reject --status + --tune-sysctl" parse_args --status --tune-sysctl
+assert_fails "reject invalid --tsubasa-transport" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-transport quic; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+assert_fails "reject invalid --tsubasa-look" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-look tls; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+assert_fails "reject invalid --tsubasa-obfs-prefix" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-obfs-prefix quic; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+assert_fails "reject invalid --tsubasa-look-site without port" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-look-site www.cloudflare.com; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+assert_fails "reject invalid --tsubasa-tun-addr" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-tun-addr 10.9.0.1; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+assert_fails "reject invalid --tsubasa-wan-if" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-wan-if "eth0;rm"; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+assert_fails "reject invalid --tsubasa-max-rate" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-max-rate 0M; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+assert_fails "reject invalid --tsubasa-conn-window" bash -c 'TSUBASA_CNS_LIB_ONLY=1 source "$1"; parse_args --tsubasa-conn-window bad; validate_tsubasa_options' _ "$INSTALL_SCRIPT"
+
+run_subtest "parse and validate advanced tsubasa options" bash -c '
+    TSUBASA_CNS_LIB_ONLY=1 source "$1"
+    parse_args --tsubasa-hop 30000-35000 --tsubasa-port 28000 --tsubasa-transport auto \
+        --tsubasa-look quic --tsubasa-look-site www.cloudflare.com:443 \
+        --tsubasa-tun-addr 10.9.0.1/24,fd09::1/64 --tsubasa-wan-if eth0 \
+        --tsubasa-max-rate 200M --tsubasa-conn-window 16M --tsubasa-reset-psk --allow-protocol-upgrade
+    validate_tsubasa_options
+    [[ $target_only == "tsubasa" && $tsubasa_transport == "auto" && $tsubasa_look == "quic" &&
+       $tsubasa_look_site == "www.cloudflare.com:443" && $tsubasa_tun_addr == "10.9.0.1/24,fd09::1/64" &&
+       $tsubasa_wan_if == "eth0" && $tsubasa_max_rate == "200M" && $tsubasa_conn_window == "16M" &&
+       $tsubasa_reset_psk == "1" && $tsubasa_allow_proto_upgrade == "1" && $tsubasa_redirect == "30000:35000" ]]
+' _ "$INSTALL_SCRIPT"
+
+run_subtest "parse --no-hop disables port hopping explicitly" bash -c '
+    TSUBASA_CNS_LIB_ONLY=1 source "$1"
+    parse_args --no-hop
+    validate_tsubasa_options
+    [[ $tsubasa_range_given == "1" && $tsubasa_range_arg == "none" && -z $tsubasa_client_range ]]
+' _ "$INSTALL_SCRIPT"
+
+# Yamabiko tsubasa:// 链接渲染校验
+y_udp=$(build_yamabiko_link "203.0.113.10" "30000" "香港 节点" "p@ss:1" 1 "30000-35000" "auto" "" "udp" "none")
+assert_eq "$y_udp" 'tsubasa://p%40ss%3A1@203.0.113.10:30000?obfs=tls&hop=30000-35000#%E9%A6%99%E6%B8%AF%20%E8%8A%82%E7%82%B9' \
+    "yamabiko link UDP obfs + hop"
+
+y_quic=$(build_yamabiko_link "2001:db8::1" "443" "v6-quic" "secret" 1 "" "quic" "www.cloudflare.com:443" "auto" "none")
+assert_eq "$y_quic" 'tsubasa://secret@[2001:db8::1]:443?transport=faketcp-auto&look=quic&sni=www.cloudflare.com&hop=off#v6-quic' \
+    "yamabiko link IPv6 + auto transport + quic look-site"
+
+y_ft=$(build_yamabiko_link "203.0.113.10" "15300" "ft" "pw" 1 "" "auto" "" "faketcp" "tls")
+assert_eq "$y_ft" 'tsubasa://pw@203.0.113.10:15300?transport=faketcp&obfs=tls#ft' \
+    "yamabiko link faketcp omits hop"
+
+# 小内存分档策略校验
+assert_eq "$(tsubasa_ram_tuning_profile 512)" "140MiB|50|16M|1" "low-RAM 512MiB profile"
+assert_eq "$(tsubasa_ram_tuning_profile 1024)" "400MiB|100||0" "mid-RAM 1024MiB profile"
+assert_eq "$(tsubasa_ram_tuning_profile 2048)" "768MiB|100||0" "high-RAM 2048MiB profile"
+
+# nftables 端口跳跃模板渲染校验
+nft_inet=$(render_tsubasa_porthop_nft inet eth0 30000-50000 15300)
+assert_contains "$nft_inet" "table inet tsubasa_hop" "nft inet table header"
+assert_contains "$nft_inet" 'iifname "eth0" udp dport 30000-50000 counter redirect to :15300' "nft inet redirect rule"
+nft_dual=$(render_tsubasa_porthop_nft dual ens3 30000-50000 15300)
+assert_contains "$nft_dual" "table ip tsubasa_hop" "nft dual ip table"
+assert_contains "$nft_dual" "table ip6 tsubasa_hop" "nft dual ip6 table"
+
+# Wire Protocol 跨代升级探测与拦截守卫校验
+assert_eq "$(detect_tsubasa_wire_protocol 'tsubasa-tun 312.25 (wire protocol 2)')" "2" "detect wire protocol 2"
+assert_eq "$(detect_tsubasa_wire_protocol 'tsubasa-tun 300.1 (wire protocol 1)')" "1" "detect wire protocol 1"
+assert_eq "$(detect_tsubasa_wire_protocol 'unknown version')" "" "detect unknown wire protocol"
+
+cat > "$tmp_dir/old_v1.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "tsubasa-tun 300.0 (wire protocol 1)"
+EOF
+cat > "$tmp_dir/new_v2.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "tsubasa-tun 312.25 (wire protocol 2)"
+EOF
+chmod +x "$tmp_dir/old_v1.sh" "$tmp_dir/new_v2.sh"
+assert_fails "block wire protocol v1 -> v2 upgrade without flag" bash -c '
+    TSUBASA_CNS_LIB_ONLY=1 source "$1"
+    check_tsubasa_protocol_upgrade_guard "$2" "$3"
+' _ "$INSTALL_SCRIPT" "$tmp_dir/old_v1.sh" "$tmp_dir/new_v2.sh"
+run_subtest "allow wire protocol v1 -> v2 upgrade with --allow-protocol-upgrade" bash -c '
+    TSUBASA_CNS_LIB_ONLY=1 source "$1"
+    parse_args --allow-protocol-upgrade
+    check_tsubasa_protocol_upgrade_guard "$2" "$3"
+' _ "$INSTALL_SCRIPT" "$tmp_dir/old_v1.sh" "$tmp_dir/new_v2.sh"
+
+# 防火墙状态文件（旧 3 字段与新 5 字段）与 Tsubasa 元数据往返读取校验
+TSUBASA_FW_FILE="$tmp_dir/tsubasa-3col.fw"
+printf '30000 30000:50000 30000\n' > "$TSUBASA_FW_FILE"
+load_tsubasa_firewall
+assert_eq "$old_tsubasa_input|$old_tsubasa_redirect|$old_tsubasa_port|$old_tsubasa_tcp|$old_tsubasa_wan_if" \
+    "30000|30000:50000|30000||" "load legacy 3-column firewall state file"
+
+TSUBASA_FW_FILE="$tmp_dir/tsubasa-5col.fw"
+printf '30000 30000:50000 30000 30000 eth0\n' > "$TSUBASA_FW_FILE"
+load_tsubasa_firewall
+assert_eq "$old_tsubasa_input|$old_tsubasa_redirect|$old_tsubasa_port|$old_tsubasa_tcp|$old_tsubasa_wan_if" \
+    "30000|30000:50000|30000|30000|eth0" "load extended 5-column firewall state file"
+
+TSUBASA_ENV_FILE="$tmp_dir/tun-rich.env"
+TSUBASA_UNIT="$tmp_dir/nonexistent.service"
+cat > "$TSUBASA_ENV_FILE" <<'EOF'
+TSUBASA_PASSWORD="rich-secret"
+GOMEMLIMIT=140MiB
+GOGC=50
+TSUBASA_FLAGS=-mode server -listen :30000 -tun-addr 10.9.0.1/24,fd09::1/64 -gateway -fec -multi -look quic -look-site www.cloudflare.com:443 -transport auto -streams -control unix:/run/tsubasa/control.sock -conn-window 16M -v
+TSUBASA_NAME="东京节点"
+TSUBASA_PORT="30000"
+TSUBASA_HOP="30000-50000"
+TSUBASA_TRANSPORT="auto"
+TSUBASA_LOOK="quic"
+TSUBASA_LOOK_SITE="www.cloudflare.com:443"
+TSUBASA_OBFS_PREFIX="none"
+TSUBASA_TUN_ADDR="10.9.0.1/24,fd09::1/64"
+TSUBASA_WAN_IF="eth0"
+TSUBASA_MAX_RATE="200M"
+TSUBASA_CONN_WINDOW="16M"
+EOF
+read_tsubasa_config
+assert_eq "$tsubasa_name|$tsubasa_client_port|$tsubasa_client_range|$tsubasa_transport|$tsubasa_look|$tsubasa_look_site|$tsubasa_tun_addr|$tsubasa_wan_if" \
+    "东京节点|30000|30000-50000|auto|quic|www.cloudflare.com:443|10.9.0.1/24,fd09::1/64|eth0" \
+    "read_tsubasa_config restores rich metadata and dual-stack TUN"
 
 printf '\n测试完成：通过 %d 项，失败 %d 项\n' "$PASS_COUNT" "$FAIL_COUNT"
 (( FAIL_COUNT == 0 ))
